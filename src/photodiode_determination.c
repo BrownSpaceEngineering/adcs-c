@@ -7,6 +7,7 @@
 #define NUM_PAIRS 9
 #define NUM_SELECTED_DIODES 5
 #define BROKEN_DIODE_INDEX 10
+#define ANGLE_BAD_INDEX 1 //pin2 (R)
 
 // Nominal brightness for generating test measurements; the fit uses raw readings.
 const float MAX_READING = 1.7f;
@@ -16,7 +17,7 @@ const float MIN_READING = 0.17f;
 // Index 0 = physical pin 1, index 17 = physical pin 18.
 const float PHOTODIODES[18][3] = {
     {-0.41445981f, 0.27968387f, 0.86602540f},   // Pin 1  (B)
-    {0.86602540f, -0.48736734f, -0.11168291f},  // Pin 2  (R)
+    {0.86602540f, -0.48736734f, -0.11168291f},  // Pin 2  (R) (angle is bad so exclude)
     {0.86602540f, 0.07387881f, -0.49451180f},   // Pin 3  (Q)
     {0.86602540f, -0.32616791f, 0.37896503f},   // Pin 4  (P)
     {0.41445981f, -0.27968387f, -0.86602540f},  // Pin 5  (D)
@@ -70,9 +71,9 @@ bool get_vec_from_photodiode_readings(const float* photodiode_readings,
 
         int brighter_index;
         float brighter_reading;
-
-        bool ok0 = (i0 != BROKEN_DIODE_INDEX) && isfinite(photodiode_readings[i0]);
-        bool ok1 = (i1 != BROKEN_DIODE_INDEX) && isfinite(photodiode_readings[i1]);
+      
+        bool ok0 = (i0 != BROKEN_DIODE_INDEX) && (i0 != ANGLE_BAD_INDEX) && isfinite(photodiode_readings[i0]);
+        bool ok1 = (i1 != BROKEN_DIODE_INDEX) && (i1 != ANGLE_BAD_INDEX) && isfinite(photodiode_readings[i1]);
 
         if (ok0 && ok1) {
             if (photodiode_readings[i0] >= photodiode_readings[i1]) {
