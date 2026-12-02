@@ -54,5 +54,14 @@ target_include_directories(adcs-plant-sim PRIVATE . linalg linalg/Include linalg
 target_link_libraries(adcs-plant-sim m)
 target_compile_definitions(adcs-plant-sim PRIVATE __GNUC_PYTHON__)
 
+# Host replica of the PVDXos PLANT_SIM dev-board build (adcs_mock.c config + adcs_task.c TLE / UTC glue)
+set(FSW_MOCK_SRC ${PLANT_SRC})
+list(REMOVE_ITEM FSW_MOCK_SRC tools/plant_sim.c)
+list(APPEND FSW_MOCK_SRC tools/pvdxos/fsw_mock_host.c)
+add_executable(adcs-fsw-mock ${FSW_MOCK_SRC})
+target_include_directories(adcs-fsw-mock PRIVATE . linalg linalg/Include linalg/PrivateInclude)
+target_link_libraries(adcs-fsw-mock m)
+target_compile_definitions(adcs-fsw-mock PRIVATE __GNUC_PYTHON__)
+
 # expose headers in an include directory if desired:
 # target_include_directories(${EXECUTABLE} PUBLIC include)

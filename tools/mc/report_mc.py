@@ -19,7 +19,13 @@ NOT_INPUTS = set(METRICS) | {"run", "sim_seed", "returncode", "error", "point_fr
                              "magcal_ready", "magcal_uT", "coil_sign",
                              "coil_on", "rej_gyro_stuck", "rej_gyro_spike", "rej_mag_stuck", "rej_mag_norm", "rej_mag_nan",
                              "rej_pd", "rej_pd_diodes", "tle_accepted", "tle_rejected", "tle_last_reject",
-                             "orbit_fail_streak", "orbit_fail_reason"}
+                             "orbit_fail_streak", "orbit_fail_reason", "scenario", "fault_types", "worst_noise",
+                             "map_bad_mag", "map_bad_gyro"}
+# SUMMARY2 (events, eclipse margins, orbit error): outcomes, not inputs
+EVENT_METRICS = ["n_handoffs", "n_drops", "handoff_ecl_margin_s", "detect_s", "recover_s", "retumbles",
+                 "rehandoff_none", "rehandoff_ecl_margin_min_s", "reacquire_max_s", "reacquire_fail",
+                 "drops_after_rehandoff", "pos_err_max_km", "pos_err_rms_km"]
+NOT_INPUTS |= set(EVENT_METRICS) | {"arm_t_s", "event_t_s", "mode_at_event", "pd_max"}
 
 
 def fnum(x):
@@ -97,9 +103,38 @@ def main():
     print(f"  {'metric':20s} {'n':>5s} {'P50':>10s} {'P90':>10s} {'P99':>10s} {'max':>10s}")
     for m in METRICS:
         xs = [fnum(r.get(m)) for r in ok]
-        xs = [x for x in xs if not math.isnan(x)]
+        xs = [x for x in xs if math.isfinite(x)]  # inf = no eclipse after it
         if xs:
             print(f"  {m:20s} {len(xs):5d} {pct(xs, .5):10.3g} {pct(xs, .9):10.3g} {pct(xs, .99):10.3g} {max(xs):10.3g}")
+
+    # ---- fault events / eclipse hand-offs (SUMMARY2) ----
+    print("\nEvents (SUMMARY2; NaN = did not happen, excluded)")
+    print(f"  {'metric':28s} {'n':>5s} {'P50':>10s} {'P90':>10s} {'P99':>10s} {'max':>10s}")
+    for m in EVENT_METRICS:
+        xs = [fnum(r.get(m)) for r in ok]
+        xs = [x for x in xs if math.isfinite(x)]  # inf = no eclipse after it
+        if xs:
+            print(f"  {m:28s} {len(xs):5d} {pct(xs, .5):10.3g} {pct(xs, .9):10.3g} {pct(xs, .99):10.3g} {max(xs):10.3g}")
+    faulted = [r for r in ok if not math.isnan(fnum(r.get("event_t_s")))]
+    if faulted:
+        rec = [r for r in faulted if not math.isnan(fnum(r.get("recover_s")))]
+        was_pt = [r for r in faulted if r.get("mode_at_event") == "1"]
+        det = [r for r in was_pt if not math.isnan(fnum(r.get("detect_s")))]
+        print(f"  fault happened in {len(faulted)}/{n} runs; pointing again (< 10 deg for 600 s) after it in "
+              f"{len(rec)}/{len(faulted)} ({100 * len(rec) / len(faulted):.1f}%)")
+        if was_pt:
+            print(f"  pointing when the fault hit: {len(was_pt)}; dropped to detumble afterwards: {len(det)}")
+    if "fault_types" in ok[0]:
+        print("\nBy fault mix (combined): runs, recovered after the fault, settled p95 <= limit")
+        groups = {}
+        for r in ok:
+            for t in r.get("fault_types", "").split("+"):
+                groups.setdefault(t, []).append(r)
+        for t, rs in sorted(groups.items()):
+            fr = [r for r in rs if not math.isnan(fnum(r.get("event_t_s")))]
+            rec = [r for r in fr if not math.isnan(fnum(r.get("recover_s")))]
+            good = [r for r in rs if fnum(r["nadir_p95"]) <= a.p95_limit]
+            print(f"  {t:16s} {len(rs):5d}  recovered {len(rec):4d}/{len(fr):<4d}  p95 ok {len(good):4d}/{len(rs)}")
 
     # ---- sensitivity ----
     inputs = [k for k in ok[0].keys() if k not in NOT_INPUTS]
@@ -127,7 +162,8 @@ def main():
         h = fnum(r["handoff_s"])
         return (0 if not math.isnan(h) else 1, fnum(r["nadir_p95"]) if not math.isnan(fnum(r["nadir_p95"])) else 1e9)
     worst = sorted(ok, key=badness, reverse=True)[: a.worst]
-    print(f"\nWorst {len(worst)} runs (rerun one: run_mc.py --start RUN --n 1 --seed <campaign seed>)")
+    sc = ok[0].get("scenario", "nominal")
+    print(f"\nWorst {len(worst)} runs (rerun one: run_mc.py --scenario {sc} --start RUN --n 1 --seed <campaign seed>)")
     print(f"  {'run':>5s} {'handoff_s':>9s} {'acq_s':>8s} {'nadir_p95':>9s} {'est_rms':>7s} {'resets':>6s} "
           f"{'|w0|':>5s} {'|gyro_b|':>8s} {'alt':>5s} {'inc':>5s}")
     for r in worst:

@@ -174,6 +174,9 @@ static bool sunlit(const double* r, const double* s) {
     return acos(c) > rho;
 }
 
+static double drag_k(const plant_config_t* c) { return 0.5 * c->drag_bc * c->rho_scale; }
+static bool in_window(double t, double t0, double t1) { return t >= t0 && t < t1; }
+
 /* ---------------- dynamics ---------------- */
 static void orbit_accel(const double* r, double* a) {
     double rn = norm3(r), rn2 = rn * rn;
@@ -185,20 +188,43 @@ static void orbit_accel(const double* r, double* a) {
     a[2] = k * r[2] * (1.0 + f * (3.0 - 5.0 * z2));
 }
 
-/* RK4 on the orbit, one step of h */
-static void orbit_rk4(double* r, double* v, double h) {
+/* Exponential atmosphere (Vallado, Fundamentals of Astrodynamics, table 8-4): kg/m^3 at h_km */
+static double atm_density(double h_km) {
+    static const double H0[] = {300, 350, 400, 450, 500, 600, 700, 800, 900, 1000};
+    static const double RHO0[] = {2.418e-11, 9.518e-12, 3.725e-12, 1.585e-12, 6.967e-13,
+                                  1.454e-13, 3.614e-14, 1.170e-14, 5.245e-15, 3.019e-15};
+    static const double HS[] = {53.628, 53.298, 58.515, 60.828, 63.822, 71.835, 88.667, 124.64, 181.05, 268.00};
+    int i = 0;
+    while (i < 9 && h_km >= H0[i + 1]) i++;
+    return RHO0[i] * exp(-(h_km - H0[i]) / HS[i]);
+}
+
+#define OMEGA_E 7.2921159e-5 /* rad/s */
+/* Gravity (J2) + drag. kd = 0.5 * Cd A / m * density scale (0 = no drag) */
+static void orbit_accel_v(const double* r, const double* v, double kd, double* a) {
+    orbit_accel(r, a);
+    if (kd > 0.0) {
+        double vr[3] = {v[0] + OMEGA_E * r[1], v[1] - OMEGA_E * r[0], v[2]}; /* relative to the rotating air */
+        double vn = norm3(vr);
+        double rho = atm_density((norm3(r) - R_E) / 1000.0);
+        for (int i = 0; i < 3; i++) a[i] -= kd * rho * vn * vr[i];
+    }
+}
+
+/* RK4 on the orbit, one step of h (h < 0 integrates backwards) */
+static void orbit_rk4(double* r, double* v, double h, double kd) {
     double k1r[3], k1v[3], k2r[3], k2v[3], k3r[3], k3v[3], k4r[3], k4v[3], rt[3], vt[3];
     memcpy(k1r, v, sizeof(k1r));
-    orbit_accel(r, k1v);
+    orbit_accel_v(r, v, kd, k1v);
     for (int i = 0; i < 3; i++) { rt[i] = r[i] + 0.5 * h * k1r[i]; vt[i] = v[i] + 0.5 * h * k1v[i]; }
     memcpy(k2r, vt, sizeof(k2r));
-    orbit_accel(rt, k2v);
+    orbit_accel_v(rt, vt, kd, k2v);
     for (int i = 0; i < 3; i++) { rt[i] = r[i] + 0.5 * h * k2r[i]; vt[i] = v[i] + 0.5 * h * k2v[i]; }
     memcpy(k3r, vt, sizeof(k3r));
-    orbit_accel(rt, k3v);
+    orbit_accel_v(rt, vt, kd, k3v);
     for (int i = 0; i < 3; i++) { rt[i] = r[i] + h * k3r[i]; vt[i] = v[i] + h * k3v[i]; }
     memcpy(k4r, vt, sizeof(k4r));
-    orbit_accel(rt, k4v);
+    orbit_accel_v(rt, vt, kd, k4v);
     for (int i = 0; i < 3; i++) {
         r[i] += h / 6.0 * (k1r[i] + 2 * k2r[i] + 2 * k3r[i] + k4r[i]);
         v[i] += h / 6.0 * (k1v[i] + 2 * k2v[i] + 2 * k3v[i] + k4v[i]);
@@ -259,16 +285,28 @@ static bool outage(plant_t* p, int* n, const double* cfg) {
 }
 
 /* Ground uplink: latch truth, slide it along its orbit by an OD timing error, fit SGP4 mean elements */
-static int do_uplink(plant_t* p, const err_model_t* e, plant_body_inputs_t* in) {
+/* dt_override: finite = use this OD timing error instead of drawing one (a bad, valid-looking TLE) */
+static int do_uplink(plant_t* p, const err_model_t* e, plant_body_inputs_t* in, double dt_override) {
     double dt_err = e->sigma_at_s * randn(p);
     if (p->n_uplinks == 0 && p->cfg.worst_case == 0) dt_err = 0.0; /* nominal: first TLE exact */
-    double a[3], r0[3], v0[3];
-    orbit_accel(p->r, a);
-    for (int i = 0; i < 3; i++) {
-        r0[i] = p->r[i] + p->v[i] * dt_err + 0.5 * a[i] * dt_err * dt_err;
-        v0[i] = p->v[i] + a[i] * dt_err;
-    }
+    if (isfinite(dt_override)) dt_err = dt_override;
+    double a[3], r0[3], v0[3], rs[3], vs[3];
     double jd = jd_now(p);
+    memcpy(rs, p->r, sizeof(rs));
+    memcpy(vs, p->v, sizeof(vs));
+    /* Stale first TLE: fit the truth orbit as it was tle_age_days ago (integrated back, drag included) */
+    if (p->n_uplinks == 0 && p->cfg.tle_age_days > 0.0) {
+        double back = p->cfg.tle_age_days * 86400.0;
+        const double h = 30.0;
+        long n = (long)ceil(back / h);
+        for (long k = 0; k < n; k++) orbit_rk4(rs, vs, -back / (double)n, drag_k(&p->cfg));
+        jd -= p->cfg.tle_age_days;
+    }
+    orbit_accel(rs, a);
+    for (int i = 0; i < 3; i++) {
+        r0[i] = rs[i] + vs[i] * dt_err + 0.5 * a[i] * dt_err * dt_err;
+        v0[i] = vs[i] + a[i] * dt_err;
+    }
     float tle[6];
     float bstar = 0.0f; /* drag off in the plant */
     double resid = adcs_tle_fit(r0, v0, jd, bstar, tle);
@@ -279,7 +317,7 @@ static int do_uplink(plant_t* p, const err_model_t* e, plant_body_inputs_t* in) 
     in->has_posn_update = true;
     p->tle_fit_resid_m = resid;
     p->n_uplinks++;
-    p->next_uplink_jd = jd + e->uplink_period_s / 86400.0;
+    p->next_uplink_jd = jd_now(p) + e->uplink_period_s / 86400.0; /* next one a full period from now */
     return 0;
 }
 
@@ -297,6 +335,25 @@ void plant_default_config(plant_config_t* cfg) {
     cfg->faults.time_invalid_t0 = cfg->faults.time_invalid_t1 = INFINITY;
     cfg->faults.detumble_only_t0 = cfg->faults.detumble_only_t1 = INFINITY;
     for (int i = 0; i < 3; i++) cfg->faults.coil_gain[i] = 1.0;
+    plant_faults_t* f = &cfg->faults;
+    f->mag_dead_t0 = f->mag_dead_t1 = INFINITY;
+    f->mag_stuck_t0 = f->mag_stuck_t1 = INFINITY;
+    f->gyro_stuck_t0 = f->gyro_stuck_t1 = INFINITY;
+    f->pd_dead_t0 = f->pd_dead_t1 = INFINITY;
+    f->pd_stuck_t0 = f->pd_stuck_t1 = INFINITY;
+    f->pd_rail_t0 = f->pd_rail_t1 = INFINITY;
+    f->pd_rail_val = 3.0;
+    f->reboot_t = INFINITY;
+    f->map_bad_t0 = f->map_bad_t1 = INFINITY;
+    /* default wrong maps: magnetometer x flipped, gyro as built */
+    const int8_t mag_bad[3] = {-1, 2, -3}, gyro_built[3] = {-2, -1, -3};
+    memcpy(f->map_bad_mag, mag_bad, sizeof(mag_bad));
+    memcpy(f->map_bad_gyro, gyro_built, sizeof(gyro_built));
+    f->dt_fault_t0 = f->dt_fault_t1 = INFINITY;
+    f->dt_scale = 1.0;
+    f->tle_bad_t = INFINITY;
+    f->tle_bad_at_s = NAN;
+    cfg->rho_scale = 1.0;
     cfg->seed = 1;
     cfg->nan_dropouts = true;
     cfg->gravity_gradient = true;
@@ -333,7 +390,39 @@ int plant_init(plant_t* p, const plant_config_t* cfg) {
     memcpy(p->gyro_bias, e.gyro_bias0, sizeof(p->gyro_bias));
     for (int i = 0; i < NUM_DIODES; i++) p->pd_gain[i] = 1.0 + e.pd_spread * (2.0 * rand_u(p) - 1.0);
     p->next_uplink_jd = cfg->start_jd; /* uplink on the first tick */
+    p->dt_tick = PLANT_DT;
+    p->dt_since_call = PLANT_DT;
     return 0;
+}
+
+void plant_shift_fault_times(plant_config_t* cfg, double t) {
+    plant_faults_t* f = &cfg->faults;
+    double* ts[] = {&f->spike_t0, &f->spike_t1, &f->mag_bias_step_t, &f->coil_fault_t, &f->gyro_dead_t0,
+                    &f->gyro_dead_t1, &f->clock_jump_t0, &f->clock_jump_t1, &f->time_invalid_t0, &f->time_invalid_t1,
+                    &f->detumble_only_t0, &f->detumble_only_t1, &f->mag_dead_t0, &f->mag_dead_t1, &f->mag_stuck_t0,
+                    &f->mag_stuck_t1, &f->gyro_stuck_t0, &f->gyro_stuck_t1, &f->pd_dead_t0, &f->pd_dead_t1,
+                    &f->pd_stuck_t0, &f->pd_stuck_t1, &f->pd_rail_t0, &f->pd_rail_t1, &f->reboot_t, &f->map_bad_t0,
+                    &f->map_bad_t1, &f->dt_fault_t0, &f->dt_fault_t1, &f->tle_bad_t, &cfg->kick_t_s};
+    for (size_t i = 0; i < sizeof(ts) / sizeof(ts[0]); i++) *ts[i] += t; /* Inf stays Inf (off) */
+}
+
+int plant_eclipse_entries(const plant_config_t* cfg, double t_end, double* out, int max) {
+    static plant_t q; /* large; not reentrant (host tool only) */
+    if (plant_init(&q, cfg) != 0) return 0;
+    double s[3];
+    sun_eci(&q, s);
+    bool lit = sunlit(q.r, s);
+    int n = 0;
+    const double h = 1.0;
+    while (q.t < t_end && n < max) {
+        orbit_rk4(q.r, q.v, h, drag_k(cfg));
+        q.t += h;
+        sun_eci(&q, s);
+        bool now_lit = sunlit(q.r, s);
+        if (lit && !now_lit) out[n++] = q.t;
+        lit = now_lit;
+    }
+    return n;
 }
 
 void plant_sense(plant_t* p, plant_body_inputs_t* in) {
@@ -347,7 +436,37 @@ void plant_sense(plant_t* p, plant_body_inputs_t* in) {
     in->jd_scalar = (int)jd_int;
     in->jd_frac = (float)(jd - jd_int);
     in->unix_time = unix_time_of(jd);
-    in->dt = (float)PLANT_DT;
+    /* timing: true tick length, what body() is told, missed / garbage ticks */
+    const plant_faults_t* F = &p->cfg.faults;
+    bool dt_win = in_window(p->t, F->dt_fault_t0, F->dt_fault_t1);
+    p->dt_tick = PLANT_DT;
+    if (dt_win && F->dt_jitter > 0.0) p->dt_tick = PLANT_DT * (1.0 + F->dt_jitter * (2.0 * rand_u(p) - 1.0));
+    in->dt = (float)(p->dt_since_call * (dt_win ? F->dt_scale : 1.0));
+    if (dt_win && F->dt_miss_p > 0.0 && rand_u(p) < F->dt_miss_p) {
+        in->skip_fsw = true; /* body() not called: the time keeps accumulating for the next call */
+    } else {
+        p->dt_since_call = 0.0;
+        if (dt_win && F->dt_bad_p > 0.0 && rand_u(p) < F->dt_bad_p) {
+            int kind = (int)(rand_u(p) * 3.0);
+            in->dt = kind == 0 ? 0.0f : (kind == 1 ? NAN : -in->dt);
+        }
+    }
+    /* warm restart; the ground re-sends a TLE after reboot_uplink_delay_s */
+    if (!p->reboot_done && p->t >= F->reboot_t) {
+        in->reboot = true;
+        p->reboot_done = true;
+        p->next_uplink_jd = jd_now(p) + F->reboot_uplink_delay_s / 86400.0;
+    }
+    /* sensor-map uplinks: wrong maps at map_bad_t0, the as-built ones at map_bad_t1 */
+    if (p->map_state == 0 && p->t >= F->map_bad_t0) {
+        in->map_event = 1;
+        memcpy(in->map_mag, F->map_bad_mag, sizeof(in->map_mag));
+        memcpy(in->map_gyro, F->map_bad_gyro, sizeof(in->map_gyro));
+        p->map_state = 1;
+    } else if (p->map_state == 1 && p->t >= F->map_bad_t1) {
+        in->map_event = 2;
+        p->map_state = 2;
+    }
     in->time_valid = !(p->t >= p->cfg.faults.time_invalid_t0 && p->t < p->cfg.faults.time_invalid_t1);
     in->detumble_only = p->t >= p->cfg.faults.detumble_only_t0 && p->t < p->cfg.faults.detumble_only_t1;
     /* clock_jump_days = nan: the flight clock reads garbage (NaN fraction of day) in the window */
@@ -357,9 +476,26 @@ void plant_sense(plant_t* p, plant_body_inputs_t* in) {
         in->unix_time = unix_time_of(jd_now(p));
     }
 
-    /* ---- TLE uplink ---- */
+    /* ---- TLE uplink (the first one at / after tle_bad_t is bad, as tle_bad_kind) ---- */
     if (p->n_uplinks == 0 || jd >= p->next_uplink_jd) {
-        if (do_uplink(p, &e, in) != 0) in->has_posn_update = false;
+        int bad = 0;
+        if (!p->tle_bad_done && p->t >= F->tle_bad_t) {
+            bad = F->tle_bad_kind;
+            p->tle_bad_done = true;
+        }
+        if (bad == 6) {
+            p->next_uplink_jd = jd_now(p) + e.uplink_period_s / 86400.0; /* dropped: nothing this period */
+        } else if (do_uplink(p, &e, in, bad == 5 ? F->tle_bad_at_s : NAN) != 0) {
+            in->has_posn_update = false;
+        } else if (bad == 1) {
+            in->no_metadata = true;
+        } else if (bad == 2) {
+            in->posn_update[2] = NAN;
+        } else if (bad == 3) {
+            in->posn_update[1] = 1.5f;
+        } else if (bad == 4) {
+            in->tle_epoch_jd += 200.0;
+        }
     }
 
     /* ---- magnetometer: body frame, T, bias + white noise ---- */
@@ -367,7 +503,6 @@ void plant_sense(plant_t* p, plant_body_inputs_t* in) {
     field_eci(p, p->r, b_eci);
     eci_to_body(p->q, b_eci, b_body);
     double mag[3];
-    const plant_faults_t* F = &p->cfg.faults;
     for (int i = 0; i < 3; i++) mag[i] = b_body[i] + e.mag_bias[i] + e.sigma_mag * randn(p);
     if (p->t >= F->mag_bias_step_t) {
         for (int i = 0; i < 3; i++) mag[i] += F->mag_bias_step[i];
@@ -423,17 +558,58 @@ void plant_sense(plant_t* p, plant_body_inputs_t* in) {
         for (int k = 0; k < NUM_DIODES; k++) pd_bad[k] = outage(p, &p->out_pd[k], PD_NAN);
     }
     if (p->t >= p->cfg.faults.gyro_dead_t0 && p->t < p->cfg.faults.gyro_dead_t1) gyro_bad = true;
-    float mag_body_f[3], gyro_body_f[3];
+    if (in_window(p->t, F->mag_dead_t0, F->mag_dead_t1)) mag_bad = true;
+    float mag_body_f[3], gyro_body_f[3], mag_live[3], gyro_live[3];
     for (int i = 0; i < 3; i++) {
         double mq = fmin(fmax(round(mag[i] / MAG_LSB_T) * MAG_LSB_T, -MAG_RANGE_T), MAG_RANGE_T);
         double gq = fmin(fmax(round(gyro[i] / GYRO_LSB_RAD_S) * GYRO_LSB_RAD_S, -GYRO_RANGE_RAD_S), GYRO_RANGE_RAD_S);
+        mag_live[i] = (float)mq;
+        gyro_live[i] = (float)gq;
         mag_body_f[i] = mag_bad ? NAN : (float)mq;
         gyro_body_f[i] = gyro_bad ? NAN : (float)gq;
+    }
+    /* frozen sensors: repeat the sample from the start of the window (optionally +-1 LSB of noise) */
+    if (in_window(p->t, F->mag_stuck_t0, F->mag_stuck_t1)) {
+        if (!p->have_stuck_mag) memcpy(p->stuck_mag, mag_live, sizeof(p->stuck_mag));
+        p->have_stuck_mag = true;
+        for (int i = 0; i < 3; i++) {
+            mag_body_f[i] = p->stuck_mag[i];
+            if (F->stuck_noisy) mag_body_f[i] += (float)((double)((int)(rand_u(p) * 3.0) - 1) * MAG_LSB_T);
+        }
+    } else {
+        p->have_stuck_mag = false;
+    }
+    if (in_window(p->t, F->gyro_stuck_t0, F->gyro_stuck_t1)) {
+        if (!p->have_stuck_gyro) memcpy(p->stuck_gyro, gyro_live, sizeof(p->stuck_gyro));
+        p->have_stuck_gyro = true;
+        for (int i = 0; i < 3; i++) {
+            gyro_body_f[i] = p->stuck_gyro[i];
+            if (F->stuck_noisy) gyro_body_f[i] += (float)((double)((int)(rand_u(p) * 3.0) - 1) * GYRO_LSB_RAD_S);
+        }
+    } else {
+        p->have_stuck_gyro = false;
     }
     /* body() takes raw sensor axes, so report what the hardware would: [U8, U9, U10] and gyro chip axes */
     mag_body_to_sensor(mag_body_f, in->magnetometer);
     gyro_body_to_sensor(gyro_body_f, in->gyro);
     for (int k = 0; k < NUM_DIODES; k++) in->photodiodes[k] = pd_bad[k] ? NAN : (float)pd[k];
+    /* photodiode faults by mask: railed / offset, frozen, dead (in that order, dead wins) */
+    bool pd_rail = in_window(p->t, F->pd_rail_t0, F->pd_rail_t1);
+    bool pd_stuck = in_window(p->t, F->pd_stuck_t0, F->pd_stuck_t1);
+    bool pd_dead = in_window(p->t, F->pd_dead_t0, F->pd_dead_t1);
+    if (pd_stuck && !p->have_stuck_pd) {
+        for (int k = 0; k < NUM_DIODES; k++) p->stuck_pd[k] = (float)pd[k];
+    }
+    p->have_stuck_pd = pd_stuck;
+    for (int k = 0; k < NUM_DIODES; k++) {
+        uint32_t bit = 1u << k;
+        if (pd_rail && (F->pd_rail_mask & bit)) in->photodiodes[k] = (float)F->pd_rail_val;
+        if (pd_stuck && (F->pd_stuck_mask & bit)) {
+            in->photodiodes[k] = p->stuck_pd[k];
+            if (F->stuck_noisy) in->photodiodes[k] += (float)(0.002 * ((int)(rand_u(p) * 3.0) - 1));
+        }
+        if (pd_dead && (F->pd_dead_mask & bit)) in->photodiodes[k] = F->pd_dead_zero ? 0.0f : NAN;
+    }
 
     /* last_mag = previous tick's sample (carries a dropped NaN forward, like the flight buffer) */
     if (!p->have_prev_mag) {
@@ -469,7 +645,7 @@ void plant_step(plant_t* p, const float* currents) {
     double r_hat[3] = {p->r[0] / rn, p->r[1] / rn, p->r[2] / rn};
     double n2 = MU_E / (rn * rn * rn);
     const int nsub = 2;
-    double h = PLANT_DT / nsub;
+    double h = p->dt_tick / nsub;
     for (int s = 0; s < nsub; s++) {
         double k1q[4], k1w[3], k2q[4], k2w[3], k3q[4], k3w[3], k4q[4], k4w[3], qt[4], wt[3];
         att_deriv(p, p->q, p->w, tq, r_hat, n2, p->cfg.gravity_gradient, k1q, k1w);
@@ -498,8 +674,9 @@ void plant_step(plant_t* p, const float* currents) {
     memcpy(p->torque, tq, sizeof(tq));
 
     /* ---- orbit ---- */
-    orbit_rk4(p->r, p->v, PLANT_DT);
-    p->t += PLANT_DT;
+    orbit_rk4(p->r, p->v, p->dt_tick, drag_k(&p->cfg));
+    p->t += p->dt_tick;
+    p->dt_since_call += p->dt_tick;
 }
 
 void plant_get_truth(const plant_t* p, plant_truth_t* truth) {
@@ -524,8 +701,20 @@ void plant_call_body(const plant_body_inputs_t* in, float* currents) {
      * body() leaves it untouched, so it is adopted once the clock is trusted again. */
     static float pending[6];
     static bool pending_valid = false;
+    if (in->reboot) {
+        body_reset(); /* warm restart: RAM state gone, including anything uplinked but not yet adopted */
+        pending_valid = false;
+    }
+    if (in->map_event == 1) {
+        body_set_sensor_maps(in->map_mag, in->map_gyro);
+    } else if (in->map_event == 2) {
+        int8_t m[3], g[3];
+        sensor_map_to_codes(&MAG_SENSOR_TO_BODY, m);
+        sensor_map_to_codes(&GYRO_SENSOR_TO_BODY, g);
+        body_set_sensor_maps(m, g);
+    }
     if (in->has_posn_update) {
-        body_set_tle_metadata(in->bstar, in->tle_epoch_jd);
+        if (!in->no_metadata) body_set_tle_metadata(in->bstar, in->tle_epoch_jd);
         memcpy(pending, in->posn_update, sizeof(pending));
         pending_valid = true;
     }
@@ -548,11 +737,17 @@ long plant_run(plant_t* p, const plant_config_t* cfg, long n_ticks, plant_fsw_st
                void* fsw_ctx, plant_tick_fn on_tick, void* tick_ctx) {
     if (plant_init(p, cfg) != 0) return -1;
     if (fsw_step == NULL) fsw_step = plant_fsw_step_host;
+    float held[3] = {0.0f, 0.0f, 0.0f};
     for (long k = 0; k < n_ticks; k++) {
         plant_body_inputs_t in;
         float currents[3] = {0.0f, 0.0f, 0.0f};
         plant_sense(p, &in);                              /* 1. truth -> sensors / clock / TLE */
-        if (fsw_step(&in, currents, fsw_ctx) != 0) return k; /* 2. flight software -> currents */
+        if (in.skip_fsw) {
+            memcpy(currents, held, sizeof(held));         /*    missed tick: the coil drivers hold */
+        } else {
+            if (fsw_step(&in, currents, fsw_ctx) != 0) return k; /* 2. flight software -> currents */
+            memcpy(held, currents, sizeof(held));
+        }
         plant_step(p, currents);                          /* 3. currents -> torque -> next state */
         if (on_tick != NULL) {
             plant_truth_t truth;
