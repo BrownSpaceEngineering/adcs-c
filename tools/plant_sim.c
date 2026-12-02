@@ -17,7 +17,25 @@
  *             coil_fault_t, coil_gain, kick_t, kick_dw (rad/s), gyro_dead_t0, gyro_dead_t1 (NaN gyro),
  *             clock_jump_t0, clock_jump_t1, clock_jump_days (flight clock offset),
  *             time_invalid_t0, time_invalid_t1 (flight software reports time_valid = false),
- *             detumble_only_t0, detumble_only_t1 (ground commands detumble-only mode)
+ *             detumble_only_t0, detumble_only_t1 (ground commands detumble-only mode),
+ *             mag_dead_t0/t1, mag_stuck_t0/t1, gyro_stuck_t0/t1, stuck_noisy (0/1),
+ *             pd_dead_mask (bit k = PHOTODIODES[k], e.g. 0x3 or 3), pd_dead_t0/t1, pd_dead_zero (0 NaN / 1 reads 0),
+ *             pd_stuck_mask, pd_stuck_t0/t1, pd_rail_mask, pd_rail_t0/t1, pd_rail_val
+ *             (a mask without t0 starts at t = 0), reboot_t, reboot_uplink_delay_s,
+ *             map_bad_t0, map_bad_t1, map_bad_mag=a,b,c, map_bad_gyro=a,b,c (uplink codes),
+ *             dt_fault_t0/t1, dt_jitter, dt_miss_p, dt_bad_p, dt_scale (any of the last four without
+ *             dt_fault_t0 apply from t = 0), tle_bad_t, tle_bad_kind (1..6, see plant.h), tle_bad_at_s
+ *   orbit+:   drag_bc (Cd A / m, m^2/kg), rho_scale, tle_age_days (first TLE fitted this long before t = 0)
+ *   timing:   arm_after_point_s=T: every fault / kick time above is RELATIVE to the moment the satellite
+ *             has been pointing for T s (the faults stay off until then), so a fault can be put in
+ *             acquisition or settled pointing without knowing the hand-off time in advance.
+ *             start_before_eclipse_s=X: start the run X s before an eclipse entry (pair with a small w0
+ *             so the first hand-off lands just before shadow).
+ *             retumble_mode=1|2, retumble_before_eclipse_s=X, retumble_after_s (pointing this long
+ *             first, default 1 orbit), retumble_len_s (default 20), retumble_count (default 1):
+ *             force a re-hand-off just before an eclipse. 1 = ground detumble-only command for
+ *             retumble_len_s, ending X + 5 s before the entry (the re-hand-off follows ~5 s later);
+ *             2 = kick_dw tumble kick X s before the entry.
  * Output: per-orbit table (unless quiet), the reject counters, and one line
  *   SUMMARY key=value ...   (see print_summary) for scripts.
  *
@@ -55,7 +73,131 @@ typedef struct {
     float *nadir, *est, *rate;
     unsigned char* pointing;
     double t_handoff;
+    /* fault arming (arm_after_point_s), events, transitions */
+    plant_t* plant;
+    plant_config_t deferred;        /* the fault set, relative to the arming time */
+    double arm_after, pt_streak, last_t, arm_t, event_t;
+    bool armed, event_seen;
+    int mode_at_event;
+#define MAX_EDGES 256
+    int n_up, n_down;
+    double up_t[MAX_EDGES], down_t[MAX_EDGES];
+    bool prev_pt;
+    /* eclipse entries (truth) */
+    double* ecl;
+    int n_ecl;
+    /* eclipse-timed retumbles */
+    int rt_mode, rt_count, rt_done;
+    double rt_before, rt_len, rt_after;
+    bool rt_sched;
+    double rt_win0, rt_win1, rt_kick_t;
+#define MAX_RT 16
+    double rt_t[MAX_RT];
+    double pd_max, pos_err_max_km;
+    /* position error: body()'s last position (stale ones skipped) vs truth at the sensing time */
+    float last_rp[3];
+    bool have_last_rp;
+    double pos_err_ss;
+    long pos_err_n;
 } logger_t;
+
+/* Earliest start of any configured fault (Inf if none) */
+static double earliest_fault(const plant_config_t* c) {
+    const plant_faults_t* f = &c->faults;
+    double ts[] = {f->spike_t0, f->mag_bias_step_t, f->coil_fault_t, f->gyro_dead_t0, f->clock_jump_t0,
+                   f->time_invalid_t0, f->detumble_only_t0, f->mag_dead_t0, f->mag_stuck_t0, f->gyro_stuck_t0,
+                   f->pd_dead_t0, f->pd_stuck_t0, f->pd_rail_t0, f->reboot_t, f->map_bad_t0, f->dt_fault_t0,
+                   f->tle_bad_t, c->kick_on ? c->kick_t_s : INFINITY};
+    double m = INFINITY;
+    for (size_t i = 0; i < sizeof(ts) / sizeof(ts[0]); i++) m = fmin(m, ts[i]);
+    return m;
+}
+
+/* First eclipse entry strictly after t (Inf if none in the precomputed list) */
+static double next_entry(const logger_t* L, double t) {
+    for (int i = 0; i < L->n_ecl; i++) {
+        if (L->ecl[i] > t) return L->ecl[i];
+    }
+    return INFINITY;
+}
+
+/* Arm the deferred faults now (shifted by t) */
+static void arm_faults(logger_t* L, double t) {
+    plant_config_t c = L->deferred;
+    plant_shift_fault_times(&c, t);
+    plant_config_t* live = &L->plant->cfg;
+    live->faults = c.faults;
+    live->kick_on = c.kick_on;
+    live->kick_t_s = c.kick_t_s;
+    live->kick_len_s = c.kick_len_s;
+    memcpy(live->kick_dw, c.kick_dw, sizeof(live->kick_dw));
+    if (L->rt_sched) { /* keep a retumble that is already scheduled */
+        if (L->rt_mode == 1) {
+            live->faults.detumble_only_t0 = L->rt_win0;
+            live->faults.detumble_only_t1 = L->rt_win1;
+        } else {
+            live->kick_on = true;
+            live->kick_t_s = L->rt_kick_t;
+        }
+    }
+    L->armed = true;
+    L->arm_t = t;
+    L->event_t = earliest_fault(live);
+}
+
+/* Fault arming, eclipse-timed retumbles, mode transitions; runs after every tick */
+static void track_events(logger_t* L, const plant_body_inputs_t* in, const plant_truth_t* tr, bool pt) {
+    double t = tr->t_s;
+    double dt = t - L->last_t;
+    L->last_t = t;
+    L->pt_streak = pt ? L->pt_streak + dt : 0.0;
+    if (pt != L->prev_pt) {
+        if (pt && L->n_up < MAX_EDGES) L->up_t[L->n_up++] = t;
+        if (!pt && L->n_down < MAX_EDGES) L->down_t[L->n_down++] = t;
+        L->prev_pt = pt;
+    }
+    if (L->arm_after > 0.0 && !L->armed && L->pt_streak >= L->arm_after) arm_faults(L, t);
+    if (!L->event_seen && t >= L->event_t) {
+        L->event_seen = true;
+        L->mode_at_event = pt ? 1 : 0;
+    }
+    /* retumble scheduling */
+    if (L->rt_mode != 0 && L->rt_done < L->rt_count && L->rt_done < MAX_RT) {
+        plant_config_t* live = &L->plant->cfg;
+        if (!L->rt_sched && L->pt_streak >= L->rt_after) {
+            double lead = L->rt_mode == 1 ? L->rt_before + 5.0 + L->rt_len : L->rt_before;
+            double te = next_entry(L, t + lead + 1.0);
+            if (isfinite(te)) {
+                if (L->rt_mode == 1) {
+                    L->rt_win0 = te - L->rt_before - 5.0 - L->rt_len;
+                    L->rt_win1 = te - L->rt_before - 5.0;
+                    live->faults.detumble_only_t0 = L->rt_win0;
+                    live->faults.detumble_only_t1 = L->rt_win1;
+                    L->rt_t[L->rt_done] = L->rt_win0;
+                } else {
+                    L->rt_kick_t = te - L->rt_before;
+                    live->kick_on = true;
+                    live->kick_t_s = L->rt_kick_t;
+                    L->rt_win1 = L->rt_kick_t + live->kick_len_s;
+                    L->rt_t[L->rt_done] = L->rt_kick_t;
+                }
+                L->rt_sched = true;
+            }
+        } else if (L->rt_sched && t > L->rt_win1) {
+            L->rt_sched = false;
+            L->rt_done++;
+            L->pt_streak = 0.0;
+        }
+    }
+    /* largest healthy photodiode reading (outside a rail fault) */
+    const plant_faults_t* f = &L->plant->cfg.faults;
+    bool railed = t >= f->pd_rail_t0 && t < f->pd_rail_t1;
+    if (!railed) {
+        for (int k = 0; k < NUM_DIODES; k++) {
+            if (isfinite(in->photodiodes[k]) && in->photodiodes[k] > L->pd_max) L->pd_max = in->photodiodes[k];
+        }
+    }
+}
 
 static void log_tick(long k, const plant_body_inputs_t* in, const float* I, const plant_truth_t* tr, void* ctx) {
     logger_t* L = (logger_t*)ctx;
@@ -76,13 +218,27 @@ static void log_tick(long k, const plant_body_inputs_t* in, const float* I, cons
     float rp[3];
     double pos_err = NAN;
     if (body_get_position(rp)) {
-        double dr[3] = {rp[0] - tr->r_eci_m[0], rp[1] - tr->r_eci_m[1], rp[2] - tr->r_eci_m[2]};
-        pos_err = sqrt(dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2]) / 1000.0;
+        /* A position bit-identical to last tick's is stale: body() returned before its orbit update (e.g. a
+         * gyro dropout while pointing), so it says nothing about the orbit model. Skip it. */
+        bool stale = L->have_last_rp && memcmp(rp, L->last_rp, sizeof(rp)) == 0;
+        memcpy(L->last_rp, rp, sizeof(rp));
+        L->have_last_rp = true;
+        if (!stale) {
+            /* body() propagated to the sensing time; this truth is one (true) tick later, so step it back */
+            double h = L->plant != NULL ? L->plant->dt_tick : PLANT_DT;
+            double dr[3];
+            for (int i = 0; i < 3; i++) dr[i] = rp[i] - (tr->r_eci_m[i] - tr->v_eci_mps[i] * h);
+            pos_err = sqrt(dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2]) / 1000.0;
+            if (pos_err > L->pos_err_max_km) L->pos_err_max_km = pos_err;
+            L->pos_err_ss += pos_err * pos_err;
+            L->pos_err_n++;
+        }
     }
     const double* w = tr->w_body_rad_s;
     double wn = sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]) / DEG;
     bool pt = body_is_pointing();
     if (pt && isnan(L->t_handoff)) L->t_handoff = tr->t_s;
+    track_events(L, in, tr, pt);
     if (pt) {
         L->pointing_ticks++;
         L->orbit_sum += nadir_err;
@@ -203,6 +359,70 @@ static void print_summary(const logger_t* L, const plant_t* p, double t_settle) 
            rj.orbit_fail_reason);
 }
 
+/* First 1 Hz index >= i0 that starts 600 s of pointing with nadir < 10 deg; -1 if none */
+static long stable_from(const logger_t* L, long i0) {
+    long run = 0;
+    if (i0 < 0) i0 = 0;
+    for (long j = i0; j < L->n_hist; j++) {
+        run = (L->pointing[j] && L->nadir[j] < 10.0f) ? run + 1 : 0;
+        if (run >= 600) return j - 599;
+    }
+    return -1;
+}
+
+/* Event / transition / eclipse metrics (appended to the SUMMARY line) */
+static void print_event_summary(const logger_t* L) {
+    /* the fault event */
+    double detect = NAN, recover = NAN;
+    if (isfinite(L->event_t) && L->event_seen) {
+        if (L->mode_at_event == 1) {
+            for (int i = 0; i < L->n_down; i++) {
+                if (L->down_t[i] >= L->event_t) {
+                    detect = L->down_t[i] - L->event_t;
+                    break;
+                }
+            }
+        }
+        long j = stable_from(L, (long)L->event_t);
+        if (j >= 0) recover = (double)j - L->event_t;
+    }
+    /* first hand-off vs the next eclipse entry */
+    double margin0 = NAN;
+    if (L->n_up > 0) margin0 = next_entry(L, L->up_t[0]) - L->up_t[0];
+    /* retumbles: re-hand-off after each, its margin to shadow, time to re-acquire, drops before the next */
+    double rh_margin_min = NAN, reacq_max = NAN;
+    int reacq_fail = 0, rh_drops = 0, rh_none = 0;
+    for (int r = 0; r < L->rt_done; r++) {
+        double t_next = r + 1 < L->rt_done ? L->rt_t[r + 1] : INFINITY;
+        double rh = NAN;
+        for (int i = 0; i < L->n_up; i++) {
+            if (L->up_t[i] > L->rt_t[r] && L->up_t[i] < t_next) {
+                rh = L->up_t[i];
+                break;
+            }
+        }
+        if (isnan(rh)) {
+            rh_none++;
+            continue;
+        }
+        double m = next_entry(L, rh) - rh;
+        rh_margin_min = isnan(rh_margin_min) ? m : fmin(rh_margin_min, m);
+        long j = stable_from(L, (long)rh);
+        if (j < 0 || (double)j >= t_next) reacq_fail++;
+        else reacq_max = isnan(reacq_max) ? (double)j - rh : fmax(reacq_max, (double)j - rh);
+        for (int i = 0; i < L->n_down; i++) {
+            if (L->down_t[i] > rh && L->down_t[i] < t_next - 1.0) rh_drops++;
+        }
+    }
+    printf("SUMMARY2 n_handoffs=%d n_drops=%d handoff_ecl_margin_s=%.1f arm_t_s=%.1f event_t_s=%.1f mode_at_event=%d "
+           "detect_s=%.1f recover_s=%.1f retumbles=%d rehandoff_none=%d rehandoff_ecl_margin_min_s=%.1f "
+           "reacquire_max_s=%.1f reacquire_fail=%d drops_after_rehandoff=%d pd_max=%.4f pos_err_max_km=%.3f "
+           "pos_err_rms_km=%.3f\n",
+           L->n_up, L->n_down, margin0, L->arm_t, isfinite(L->event_t) ? L->event_t : NAN, L->mode_at_event, detect,
+           recover, L->rt_done, rh_none, rh_margin_min, reacq_max, reacq_fail, rh_drops, L->pd_max, L->pos_err_max_km,
+           L->pos_err_n ? sqrt(L->pos_err_ss / (double)L->pos_err_n) : NAN);
+}
+
 /* ---------------- argument parsing ---------------- */
 static int parse_vec(const char* s, double* out, int n) {
     char* end;
@@ -218,6 +438,13 @@ static int parse_vec(const char* s, double* out, int n) {
     return 0;
 }
 
+static int parse_codes(const char* s, int8_t* out) {
+    double v[3];
+    if (parse_vec(s, v, 3)) return -1;
+    for (int i = 0; i < 3; i++) out[i] = (int8_t)lround(v[i]);
+    return 0;
+}
+
 typedef struct {
     double orbits, w0, coupling, alt_km, ecc, inc, raan, argp, ma, epoch_offset_days;
     int worst, quiet, gg, nan;
@@ -225,11 +452,15 @@ typedef struct {
     const char* csv;
     bool have_w0_vec, have_q0, have_J;
     double w0_vec[3], q0[4], J6[6];
+    double arm_after_point_s, start_before_eclipse_s, rt_before, rt_len, rt_after;
+    int rt_mode, rt_count;
 } opts_t;
 
 static const char* RUN_KEYS[] = {"orbits",   "worst",   "seed",  "w0",       "csv",    "coupling", "quiet",
                                  "gg",       "nan",     "alt_km", "ecc",     "inc_deg", "raan_deg", "argp_deg",
-                                 "ma_deg",   "epoch_offset_days", "w0_vec", "q0", "J", NULL};
+                                 "ma_deg",   "epoch_offset_days", "w0_vec", "q0", "J", "arm_after_point_s",
+                                 "start_before_eclipse_s", "retumble_mode", "retumble_before_eclipse_s",
+                                 "retumble_len_s", "retumble_after_s", "retumble_count", NULL};
 
 static bool is_run_key(const char* key) {
     for (int i = 0; RUN_KEYS[i] != NULL; i++) {
@@ -259,6 +490,13 @@ static int apply_run_kv(const char* key, const char* val, opts_t* o) {
     else if (!strcmp(key, "w0_vec")) { if (parse_vec(val, o->w0_vec, 3)) return -1; o->have_w0_vec = true; }
     else if (!strcmp(key, "q0")) { if (parse_vec(val, o->q0, 4)) return -1; o->have_q0 = true; }
     else if (!strcmp(key, "J")) { if (parse_vec(val, o->J6, 6)) return -1; o->have_J = true; }
+    else if (!strcmp(key, "arm_after_point_s")) o->arm_after_point_s = atof(val);
+    else if (!strcmp(key, "start_before_eclipse_s")) o->start_before_eclipse_s = atof(val);
+    else if (!strcmp(key, "retumble_mode")) o->rt_mode = atoi(val);
+    else if (!strcmp(key, "retumble_before_eclipse_s")) o->rt_before = atof(val);
+    else if (!strcmp(key, "retumble_len_s")) o->rt_len = atof(val);
+    else if (!strcmp(key, "retumble_after_s")) o->rt_after = atof(val);
+    else if (!strcmp(key, "retumble_count")) o->rt_count = atoi(val);
     return 0;
 }
 
@@ -299,6 +537,42 @@ static int apply_truth_kv(const char* key, const char* val, plant_config_t* cfg)
     else if (!strcmp(key, "coil_gain")) v3 = f->coil_gain;
     else if (!strcmp(key, "kick_t")) { cfg->kick_on = true; cfg->kick_t_s = atof(val); }
     else if (!strcmp(key, "kick_dw")) v3 = cfg->kick_dw;
+    else if (!strcmp(key, "mag_dead_t0")) f->mag_dead_t0 = atof(val);
+    else if (!strcmp(key, "mag_dead_t1")) f->mag_dead_t1 = atof(val);
+    else if (!strcmp(key, "mag_stuck_t0")) f->mag_stuck_t0 = atof(val);
+    else if (!strcmp(key, "mag_stuck_t1")) f->mag_stuck_t1 = atof(val);
+    else if (!strcmp(key, "gyro_stuck_t0")) f->gyro_stuck_t0 = atof(val);
+    else if (!strcmp(key, "gyro_stuck_t1")) f->gyro_stuck_t1 = atof(val);
+    else if (!strcmp(key, "stuck_noisy")) f->stuck_noisy = atoi(val);
+    else if (!strcmp(key, "pd_dead_mask")) f->pd_dead_mask = (uint32_t)strtoul(val, NULL, 0);
+    else if (!strcmp(key, "pd_dead_t0")) f->pd_dead_t0 = atof(val);
+    else if (!strcmp(key, "pd_dead_t1")) f->pd_dead_t1 = atof(val);
+    else if (!strcmp(key, "pd_dead_zero")) f->pd_dead_zero = atoi(val);
+    else if (!strcmp(key, "pd_stuck_mask")) f->pd_stuck_mask = (uint32_t)strtoul(val, NULL, 0);
+    else if (!strcmp(key, "pd_stuck_t0")) f->pd_stuck_t0 = atof(val);
+    else if (!strcmp(key, "pd_stuck_t1")) f->pd_stuck_t1 = atof(val);
+    else if (!strcmp(key, "pd_rail_mask")) f->pd_rail_mask = (uint32_t)strtoul(val, NULL, 0);
+    else if (!strcmp(key, "pd_rail_t0")) f->pd_rail_t0 = atof(val);
+    else if (!strcmp(key, "pd_rail_t1")) f->pd_rail_t1 = atof(val);
+    else if (!strcmp(key, "pd_rail_val")) f->pd_rail_val = atof(val);
+    else if (!strcmp(key, "reboot_t")) f->reboot_t = atof(val);
+    else if (!strcmp(key, "reboot_uplink_delay_s")) f->reboot_uplink_delay_s = atof(val);
+    else if (!strcmp(key, "map_bad_t0")) f->map_bad_t0 = atof(val);
+    else if (!strcmp(key, "map_bad_t1")) f->map_bad_t1 = atof(val);
+    else if (!strcmp(key, "map_bad_mag")) { if (parse_codes(val, f->map_bad_mag)) return -1; }
+    else if (!strcmp(key, "map_bad_gyro")) { if (parse_codes(val, f->map_bad_gyro)) return -1; }
+    else if (!strcmp(key, "dt_fault_t0")) f->dt_fault_t0 = atof(val);
+    else if (!strcmp(key, "dt_fault_t1")) f->dt_fault_t1 = atof(val);
+    else if (!strcmp(key, "dt_jitter")) f->dt_jitter = atof(val);
+    else if (!strcmp(key, "dt_miss_p")) f->dt_miss_p = atof(val);
+    else if (!strcmp(key, "dt_bad_p")) f->dt_bad_p = atof(val);
+    else if (!strcmp(key, "dt_scale")) f->dt_scale = atof(val);
+    else if (!strcmp(key, "tle_bad_t")) f->tle_bad_t = atof(val);
+    else if (!strcmp(key, "tle_bad_kind")) f->tle_bad_kind = atoi(val);
+    else if (!strcmp(key, "tle_bad_at_s")) f->tle_bad_at_s = atof(val);
+    else if (!strcmp(key, "drag_bc")) cfg->drag_bc = atof(val);
+    else if (!strcmp(key, "rho_scale")) cfg->rho_scale = atof(val);
+    else if (!strcmp(key, "tle_age_days")) cfg->tle_age_days = atof(val);
     else if (!is_run_key(key)) {
         fprintf(stderr, "unknown option %s\n", key);
         return -1;
@@ -379,8 +653,29 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 3; j++) cfg.mag_coil_coupling[i][j] = o.coupling * 1e-6 * shape[i][j];
 
+    /* a photodiode mask / timing fault without a start time applies from t = 0 */
+    plant_faults_t* F = &cfg.faults;
+    if (F->pd_dead_mask && isinf(F->pd_dead_t0)) F->pd_dead_t0 = 0.0;
+    if (F->pd_stuck_mask && isinf(F->pd_stuck_t0)) F->pd_stuck_t0 = 0.0;
+    if (F->pd_rail_mask && isinf(F->pd_rail_t0)) F->pd_rail_t0 = 0.0;
+    bool dt_any = F->dt_jitter > 0.0 || F->dt_miss_p > 0.0 || F->dt_bad_p > 0.0 || fabs(F->dt_scale - 1.0) > 1e-12;
+    if (dt_any && isinf(F->dt_fault_t0)) F->dt_fault_t0 = 0.0;
+
     const double t_orbit = 2.0 * M_PI * sqrt(a_km * a_km * a_km / MU_KM);
-    logger_t L = {0};
+    /* start X s before an eclipse entry */
+    if (o.start_before_eclipse_s > 0.0) {
+        double te[64];
+        int n = plant_eclipse_entries(&cfg, 3.0 * t_orbit + o.start_before_eclipse_s, te, 64);
+        int i = 0;
+        while (i < n && te[i] < o.start_before_eclipse_s) i++;
+        if (i == n) {
+            fprintf(stderr, "no eclipse found (full-sun orbit?), starting at the TLE epoch\n");
+        } else {
+            cfg.start_jd += (te[i] - o.start_before_eclipse_s) / 86400.0;
+        }
+    }
+    static logger_t L; /* large (holds a plant_config_t copy) */
+    memset(&L, 0, sizeof(L));
     L.quiet = o.quiet != 0;
     L.t_orbit = t_orbit;
     L.n_ticks = (long)(o.orbits * t_orbit / PLANT_DT);
@@ -391,6 +686,32 @@ int main(int argc, char** argv) {
     L.est = malloc(nh * sizeof(float));
     L.rate = malloc(nh * sizeof(float));
     L.pointing = malloc(nh);
+    /* truth eclipse entries over the run (+ an orbit, for margins near the end) */
+    double t_run = o.orbits * t_orbit;
+    L.ecl = malloc(sizeof(double) * 512);
+    L.n_ecl = plant_eclipse_entries(&cfg, t_run + t_orbit, L.ecl, 512);
+    L.plant = NULL; /* set below */
+    L.event_t = INFINITY;
+    L.arm_t = NAN;
+    L.mode_at_event = -1;
+    L.pd_max = 0.0;
+    L.rt_mode = o.rt_mode;
+    L.rt_before = o.rt_before;
+    L.rt_len = o.rt_len > 0.0 ? o.rt_len : 20.0;
+    L.rt_after = o.rt_after > 0.0 ? o.rt_after : t_orbit;
+    L.rt_count = o.rt_count > 0 ? o.rt_count : 1;
+    if (o.rt_mode == 2) cfg.kick_on = false; /* the retumble owns the kick */
+    /* faults relative to pointing: hold them back (all off) until armed */
+    L.arm_after = o.arm_after_point_s;
+    if (L.arm_after > 0.0) {
+        L.deferred = cfg;
+        plant_config_t off;
+        plant_default_config(&off);
+        cfg.faults = off.faults;
+        cfg.kick_on = false;
+    } else {
+        L.event_t = earliest_fault(&cfg);
+    }
     if (strcmp(o.csv, "none") != 0) {
         L.csv = fopen(o.csv, "w");
         if (L.csv) {
@@ -405,7 +726,8 @@ int main(int argc, char** argv) {
     /* The closed loop: plant -> body() -> plant, every 0.1 s.
      * For PIL, replace plant_fsw_step_host with a function that talks to the target. */
     body_reset();
-    plant_t plant;
+    static plant_t plant;
+    L.plant = &plant;
     long done = plant_run(&plant, &cfg, L.n_ticks, plant_fsw_step_host, NULL, log_tick, &L);
     if (L.csv) fclose(L.csv);
     if (done < 0) {
@@ -425,9 +747,11 @@ int main(int argc, char** argv) {
                rj.innovation_gated, rj.tle_accepted, rj.tle_rejected);
     }
     print_summary(&L, &plant, t_orbit); /* settled = one orbit after the hand-off */
+    print_event_summary(&L);
     free(L.nadir);
     free(L.est);
     free(L.rate);
     free(L.pointing);
+    free(L.ecl);
     return done == L.n_ticks ? 0 : 1;
 }

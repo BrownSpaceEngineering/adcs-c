@@ -1,3 +1,5 @@
 build*/
 .cache*/
 scratch/
+overnight_results/
+__pycache__/

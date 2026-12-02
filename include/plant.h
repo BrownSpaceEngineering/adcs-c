@@ -56,6 +56,41 @@ typedef struct {
     double clock_jump_days;
     double time_invalid_t0, time_invalid_t1; /* s, flight software reports time_valid = false in [t0, t1) */
     double detumble_only_t0, detumble_only_t1; /* s, ground commands detumble-only mode in [t0, t1) */
+
+    /* Dead / stuck sensors. "Stuck" repeats the sample taken at t0 for the whole window. With stuck_noisy
+     * the frozen value also gets +-1 LSB of fresh noise (a frozen part behind a live ADC), which the
+     * bit-identical repeat check in body() cannot see. */
+    double mag_dead_t0, mag_dead_t1;     /* s, magnetometer outputs NaN in [t0, t1) */
+    double mag_stuck_t0, mag_stuck_t1;   /* s, magnetometer frozen in [t0, t1) */
+    double gyro_stuck_t0, gyro_stuck_t1; /* s, gyro frozen in [t0, t1) */
+    int stuck_noisy;
+    /* Photodiodes, by bit mask over the 18 diodes (bit k = PHOTODIODES[k]) */
+    double pd_dead_t0, pd_dead_t1;       /* s, masked diodes dead in [t0, t1) */
+    uint32_t pd_dead_mask;
+    int pd_dead_zero;                    /* 0: dead diodes read NaN, 1: they read 0 (open / dark) */
+    double pd_stuck_t0, pd_stuck_t1;     /* s, masked diodes frozen in [t0, t1) */
+    uint32_t pd_stuck_mask;
+    double pd_rail_t0, pd_rail_t1;       /* s, masked diodes read pd_rail_val in [t0, t1) (railed / offset) */
+    uint32_t pd_rail_mask;
+    double pd_rail_val;
+
+    /* Flight-software events (the host step function acts on them; on PIL the target must) */
+    double reboot_t;                     /* s, body_reset() at this time (warm restart); Inf = off */
+    double reboot_uplink_delay_s;        /* s after the reboot until the ground re-sends a TLE */
+    double map_bad_t0, map_bad_t1;       /* s, ground uplinks the WRONG sensor maps at t0, the as-built ones at t1 */
+    int8_t map_bad_mag[3], map_bad_gyro[3]; /* uplink codes (sensor_frames.h) for the wrong maps */
+    double dt_fault_t0, dt_fault_t1;     /* s, timing faults in [t0, t1): */
+    double dt_jitter;                    /*   true tick length PLANT_DT * (1 + dt_jitter * U(-1, 1)) */
+    double dt_miss_p;                    /*   probability body() is not called this tick (coils hold) */
+    double dt_bad_p;                     /*   probability body() is told dt = 0 / NaN / negative */
+    double dt_scale;                     /*   body() is told dt * dt_scale (wrong timer rate); 1 = right */
+
+    /* Ground segment: the first uplink at or after tle_bad_t is bad, as tle_bad_kind:
+     *   1 no metadata, 2 NaN elements, 3 e >= 1, 4 epoch 200 days off, 5 wrong orbit
+     *   (OD timing error tle_bad_at_s, valid-looking), 6 dropped (nothing sent that period) */
+    double tle_bad_t;
+    int tle_bad_kind;
+    double tle_bad_at_s;
 } plant_faults_t;
 
 typedef struct {
@@ -88,6 +123,15 @@ typedef struct {
     double J[3][3];                 /* kg m^2, body axes */
     plant_errors_t err;
     plant_faults_t faults;
+
+    /* Atmospheric drag on the truth orbit (exponential atmosphere). Off (0) by default. The ground TLE
+     * is still fitted with B* = 0, so with drag on, an aging TLE drifts along-track like a real one
+     * whose B* is wrong (conservative). */
+    double drag_bc;                 /* Cd * A / m, m^2/kg (3U: ~0.005 .. 0.02) */
+    double rho_scale;               /* density multiplier (solar activity), 1 = table */
+    /* Age of the first TLE (days): it is fitted to the truth orbit this long BEFORE t = 0, so a run
+     * can start with a stale TLE instead of simulating the days in between. 0 = fresh. */
+    double tle_age_days;
 } plant_config_t;
 
 /* Exactly the arguments body() takes for one tick (plus the TLE metadata call). */
@@ -106,6 +150,12 @@ typedef struct {
     int jd_scalar;
     float jd_frac;
     float dt;
+    /* Flight-software events (plant_call_body / plant_run handle them on the host) */
+    bool skip_fsw;                  /* missed tick: don't call body(), hold the previous coil currents */
+    bool reboot;                    /* body_reset() before this tick's call */
+    bool no_metadata;               /* bad uplink: elements sent without body_set_tle_metadata */
+    int map_event;                  /* 0 none, 1 uplink map_mag / map_gyro, 2 uplink the as-built maps */
+    int8_t map_mag[3], map_gyro[3];
 } plant_body_inputs_t;
 
 /* Truth, for logging / scoring */
@@ -141,6 +191,14 @@ typedef struct {
     double next_uplink_jd;
     int n_uplinks;
     double tle_fit_resid_m;
+    /* timing */
+    double dt_tick;                 /* true length of the current tick (s) */
+    double dt_since_call;           /* true time since body() was last called (s) */
+    /* fault state */
+    float stuck_mag[3], stuck_gyro[3], stuck_pd[NUM_DIODES]; /* frozen values (body frame / raw) */
+    bool have_stuck_mag, have_stuck_gyro, have_stuck_pd;
+    bool reboot_done, tle_bad_done;
+    int map_state;                  /* 0 as-built, 1 wrong maps uplinked, 2 restored */
     /* RNG */
     uint64_t rng[4];
     bool have_spare_normal;
@@ -158,7 +216,12 @@ void plant_sense(plant_t* p, plant_body_inputs_t* in);
 /* Apply coil currents (A) for one tick and integrate the truth state forward PLANT_DT */
 void plant_step(plant_t* p, const float* currents);
 void plant_get_truth(const plant_t* p, plant_truth_t* truth);
-/* Host convenience: metadata + body() call for one tick */
+/* Add t (s) to every fault time (kick too): arms a fault set that was written relative to t = 0 */
+void plant_shift_fault_times(plant_config_t* cfg, double t);
+/* Truth eclipse entry times (s since start, sunlit -> shadow) in [0, t_end), found from the orbit alone
+ * (independent of attitude). Returns how many were written (at most max). */
+int plant_eclipse_entries(const plant_config_t* cfg, double t_end, double* out, int max);
+/* Host convenience: metadata + body() call for one tick (also acts on reboot / map / metadata events) */
 void plant_call_body(const plant_body_inputs_t* in, float* currents);
 
 /*
