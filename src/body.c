@@ -29,8 +29,8 @@
 
 // Providence, lla2ecef(41.825226, -71.418884, 0) (see eceftoeci.m)
 float PVD_ECEF[3] = {6.3761e6f, -0.1387e6f, 0.0807e6f};
-const float DETUMBLING_GYRO_THRESHOLD = 0.005; // rad/s (~4-5x orbit rate; pointing failed to converge from 0.014)
-const float DETUMBLING_MAG_THRESHOLD = 4e-7f;  // |dB/dt|, T/s. TODO: tune (anything in T/s passes)
+const float DETUMBLING_GYRO_THRESHOLD = 0.0262f; // rad/s = 1.5 deg/s. 
+const float DETUMBLING_MAG_THRESHOLD = 1e-6f;  // |dB/dt|, T/s. TODO: tune (anything in T/s passes)
 // B-dot gain for m = -k dB/dt (A m^2 per T/s). Sized from the optimal-gain result
 // k* = 2 w_orb (1 + sin xi_m) J_min / |B|^2 (Avanzini & Giulietti 2012) with w_orb = 1.07e-3 rad/s,
 // xi_m ~ 60 deg, J_min = 0.0124 kg m^2, |B| ~ 30 uT -> ~5e4. That optimum assumes continuous,
