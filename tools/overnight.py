@@ -17,8 +17,10 @@ Steps (each writes into overnight_results/<date_time>/):
   6. mc/<scenario>.csv  Monte Carlo per scenario (tools/mc/run_mc.py --scenario), most important first.
                         Run counts are scaled from a timing calibration so the whole night fits in --hours;
                         if the night runs long, later scenarios shrink or are skipped (listed in SUMMARY.md).
-  7. reports/<scenario>.txt   tools/mc/report_mc.py for each campaign
-  8. SUMMARY.md         one table over all scenarios + the steps above, and how to re-run a bad case
+  7. reports/<scenario>.txt   tools/mc/report_mc.py for each campaign (every metric, sensitivities, worst runs)
+  8. SUMMARY.md         one overview table over all scenarios, then a section per scenario with the metrics
+                        that answer ITS question, broken down by what it varies (tools/mc/views.py), plus the
+                        steps above and how to re-run a bad case
 
 Standard library only. On macOS it keeps the machine awake (caffeinate) while it runs; leave the
 laptop plugged in. Results are reproducible: same --seed and run index -> same run.
@@ -44,6 +46,7 @@ RUN_MC = os.path.join(HERE, "mc", "run_mc.py")
 REPORT_MC = os.path.join(HERE, "mc", "report_mc.py")
 sys.path.insert(0, os.path.join(HERE, "mc"))
 from run_mc import SCENARIOS  # noqa: E402
+import views  # noqa: E402
 
 # Priority order and base run counts (scaled by the time budget). Most important first, so a short
 # night still covers them; the pessimistic all-worst reference goes last.
@@ -319,7 +322,7 @@ def main():
 
     rep = os.path.join(out, "reports")
     os.makedirs(rep, exist_ok=True)
-    table = []
+    table, details = [], []
     for sc in done:
         path = os.path.join(out, "mc", f"{sc}.csv")
         run([sys.executable, REPORT_MC, path, "--p95-limit", str(a.p95_limit), "--handoff-limit-orbits",
@@ -328,6 +331,12 @@ def main():
             table.append(scenario_row(sc, path, a.p95_limit, a.handoff_limit_orbits))
         except Exception as e:  # a broken CSV should not lose the rest of the summary
             table.append(f"| {sc} | (could not summarize: {e}) |")
+        try:
+            d = views.render(path, a.p95_limit)
+            open(os.path.join(rep, f"{sc}_view.md"), "w").write(d)
+            details.append(d)
+        except Exception as e:
+            details.append(f"### {sc}\n\n(view failed: {e})\n")
     log("reports written")
 
     hours = (time.time() - t0) / 3600
@@ -358,6 +367,10 @@ def main():
            "|---|---|---|---|---|---|---|---|---|---|---|---|---|"] + table
     if skipped:
         md += ["", f"Skipped (out of time): {', '.join(skipped)}. Run them with `--only {','.join(skipped)}`."]
+    md += ["", "## Scenario details", "",
+           "Each scenario read with the metrics for its own question (tools/mc/views.py). Fault scenarios: "
+           "**recovered** = pointing again (< 10 deg for 600 s) after the fault; **dropped to B-dot** counts runs "
+           "that were pointing when it hit.", ""] + details
     md += ["", "## Scenario descriptions", ""] + [f"- **{k}** ({v[0]:g} orbits): {v[1]}" for k, v in SCENARIOS.items()]
     md += ["", "## Re-running one bad case", "",
            "Each report ends with its worst runs. To reproduce run R of scenario S exactly, with a time history:", "",
