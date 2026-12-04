@@ -428,6 +428,12 @@ def sc_handoff_bias(rng, p):
     return {}
 
 
+def sc_gyro_datasheet(rng, p):
+    # gyro turn-on offset from the SCH16T-K01 sheet: 3-sigma 0.4 deg/s = 6.981e-3 rad/s per axis, Gaussian
+    p["gyro_bias0"] = [rng.gauss(0.0, 6.981e-3 / 3.0) for _ in range(3)]
+    return {}
+
+
 def sc_worst_full(rng, p):
     # every worst case at once (reference only): drop the nominal noise draws so worst=1's values apply
     for k in list(WORST_NOISE) + ["uplink_days"]:
@@ -466,6 +472,7 @@ SCENARIOS = {
     "tle_faults": (6, "one bad TLE uplink (kinds 1-6), with drag", sc_tle_faults),
     "stale_tle": (16, "TLE 0-14 days old at start, never refreshed, with drag (~1 day run)", sc_stale_tle),
     "coupling_high": (6, "coil -> magnetometer coupling 2-10 uT/A", sc_coupling_high),
+    "gyro_datasheet": (6, "nominal draws, gyro offset from the SCH16T sheet (3-sigma 0.4 deg/s per axis)", sc_gyro_datasheet),
     "handoff_bias": (6, "gyro bias magnitude 0-8 mrad/s vs the 5 mrad/s hand-off gate", sc_handoff_bias),
     "combined": (8, "2-3 faults + 1-3 worst-case noise settings", sc_combined),
     "worst_full": (6, "every worst case at once (pessimistic reference)", sc_worst_full),
