@@ -34,6 +34,8 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 DEFAULT_SIM = os.path.join(REPO, "build", "adcs-plant-sim")
 
 # Nominal inertia (kg m^2): Simulink Spacecraft Dynamics block (symmetric part) == plant.c J_SC
+GYRO_BIAS_SIGMA = 6.981e-3 / 3.0   # rad/s per axis, SCH16T-K01 offset (3-sigma 0.4 deg/s)
+
 J_NOM = [[0.029730, 24.4275e-6, 3672.061e-6],
          [24.4275e-6, 36414.034e-6, -285.496e-6],
          [3672.061e-6, -285.496e-6, 12429.899e-6]]
@@ -142,7 +144,9 @@ def draw(i, base_seed):
     # Simulink "Sensors (noise)" block (plant.c plant_error_model).
     p["sigma_mag"] = u(rng, 30e-9, 50e-9)
     p["mag_bias"] = [u(rng, -500e-9, 500e-9) for _ in range(3)]          # residual hard iron
-    p["gyro_bias0"] = [u(rng, -5e-3, 5e-3) for _ in range(3)]            # NOTE: hand-off threshold issue (#2)
+    # SCH16T-K01 sheet: turn-on offset 3-sigma 0.4 deg/s = 6.981e-3 rad/s per axis (Gaussian). Uncalibrated:
+    # if the flight unit's offset is measured on the ground, replace this with the residual after that.
+    p["gyro_bias0"] = [rng.gauss(0.0, GYRO_BIAS_SIGMA) for _ in range(3)]
     gscale = u(rng, 1.0, 3.0)
     p["sigma_gyro"] = [3.2e-5 * gscale, 3.2e-5 * gscale, 4.8e-5 * gscale]  # LPF1 13 Hz nominal .. 3x
     p["sigma_rrw"] = u(rng, 1.4e-7, 5e-7)
@@ -173,7 +177,7 @@ def _worst_signs(rng, mag):
 WORST_NOISE = {
     "sigma_mag": lambda rng: 50e-9,
     "mag_bias": lambda rng: _worst_signs(rng, 500e-9),
-    "gyro_bias0": lambda rng: _worst_signs(rng, 5e-3),
+    "gyro_bias0": lambda rng: _worst_signs(rng, 3.0 * GYRO_BIAS_SIGMA),   # datasheet 3-sigma on every axis
     "sigma_gyro": lambda rng: [3.2e-5 * 3, 3.2e-5 * 3, 4.8e-5 * 3],
     "sigma_rrw": lambda rng: 5e-7,
     "sigma_pd": lambda rng: 0.02,
@@ -365,10 +369,11 @@ def sc_high_tipoff(rng, p):
 
 
 def sc_eclipse_handoff(rng, p):
-    # first hand-off lands just before shadow: start shortly before an eclipse, slow enough (< the 0.005 rad/s
-    # gyro gate) to be calm right away, small gyro bias so the gate is not held open by bias alone
-    p["w0_vec"] = unit_scaled(rng, u(rng, 0.0, 0.2))
-    p["gyro_bias0"] = [u(rng, -0.5e-3, 0.5e-3) for _ in range(3)]
+    # first hand-off lands just before shadow: start shortly before an eclipse, already slow enough to pass the
+    # hand-off checks right away (gyro gate DETUMBLING_GYRO_THRESHOLD = 1.5 deg/s on the raw gyro, so the true
+    # rate plus the drawn bias must stay under it; the dB/dt check also has to pass). Bias: the default
+    # (datasheet) draw. If hand-off still comes late, handoff_ecl_margin_s shows it.
+    p["w0_vec"] = unit_scaled(rng, u(rng, 0.0, 0.5))
     return {"start_before_eclipse_s": u(rng, 15, 300)}
 
 
@@ -389,8 +394,10 @@ def armed(gen):
 
 
 def sc_sensor_faults(rng, p):
-    f = rng.choice(SENSOR_FAULTS)(rng, u(rng, 0, 600))
+    g = rng.choice(SENSOR_FAULTS)
+    f = g(rng, u(rng, 0, 600))
     f["arm_after_point_s"] = arm_time(rng)
+    f["fault_types"] = g.__name__[2:]
     return f
 
 
@@ -422,15 +429,10 @@ def sc_coupling_high(rng, p):
 
 
 def sc_handoff_bias(rng, p):
-    # gyro turn-on bias magnitude swept 0-8 mrad/s (random direction): the detumble -> pointing gate checks
-    # the RAW gyro against DETUMBLING_GYRO_THRESHOLD (5 mrad/s), so this maps hand-off time vs |bias|
-    p["gyro_bias0"] = unit_scaled(rng, u(rng, 0.0, 8e-3))
-    return {}
-
-
-def sc_gyro_datasheet(rng, p):
-    # gyro turn-on offset from the SCH16T-K01 sheet: 3-sigma 0.4 deg/s = 6.981e-3 rad/s per axis, Gaussian
-    p["gyro_bias0"] = [rng.gauss(0.0, 6.981e-3 / 3.0) for _ in range(3)]
+    # gyro turn-on bias magnitude swept 0-20 mrad/s (random direction). The detumble -> pointing gate checks the
+    # RAW gyro against DETUMBLING_GYRO_THRESHOLD (26 mrad/s = 1.5 deg/s): the datasheet 3-sigma reaches ~12 mrad/s
+    # in magnitude, and the rest of the range shows how much margin is left before bias blocks hand-off.
+    p["gyro_bias0"] = unit_scaled(rng, u(rng, 0.0, 20e-3))
     return {}
 
 
@@ -457,7 +459,7 @@ SCENARIOS = {
     "low_inc": (6, "inclination 0-25 deg (weak field-direction change: poor torque authority)", sc_low_inc),
     "long_eclipse": (6, "orbit plane chosen with |beta| < 5 deg (longest eclipses)", sc_long_eclipse),
     "high_tipoff": (12, "tip-off 30-60 deg/s", sc_high_tipoff),
-    "eclipse_handoff": (2, "first hand-off 15-300 s before an eclipse entry", sc_eclipse_handoff),
+    "eclipse_handoff": (2, "first hand-off 15-300 s before an eclipse entry (tip-off < 0.5 deg/s)", sc_eclipse_handoff),
     "retumble_eclipse": (8, "twice: ground detumble-only, re-hand-off 10-300 s before shadow", sc_retumble_eclipse),
     "kick": (6, "tumble kick 0.05-0.6 rad/s while pointing", armed(f_kick)),
     "reboot": (8, "warm restart (body_reset) while pointing, TLE re-sent 5 min-2 h later", armed(f_reboot)),
@@ -472,8 +474,7 @@ SCENARIOS = {
     "tle_faults": (6, "one bad TLE uplink (kinds 1-6), with drag", sc_tle_faults),
     "stale_tle": (16, "TLE 0-14 days old at start, never refreshed, with drag (~1 day run)", sc_stale_tle),
     "coupling_high": (6, "coil -> magnetometer coupling 2-10 uT/A", sc_coupling_high),
-    "gyro_datasheet": (6, "nominal draws, gyro offset from the SCH16T sheet (3-sigma 0.4 deg/s per axis)", sc_gyro_datasheet),
-    "handoff_bias": (6, "gyro bias magnitude 0-8 mrad/s vs the 5 mrad/s hand-off gate", sc_handoff_bias),
+    "handoff_bias": (6, "gyro bias magnitude 0-20 mrad/s vs the 26 mrad/s (1.5 deg/s) hand-off gate", sc_handoff_bias),
     "combined": (8, "2-3 faults + 1-3 worst-case noise settings", sc_combined),
     "worst_full": (6, "every worst case at once (pessimistic reference)", sc_worst_full),
 }
