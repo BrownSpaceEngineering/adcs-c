@@ -43,6 +43,12 @@ const float DETUMBLING_MAG_THRESHOLD = 1e-6f;  // |dB/dt|, T/s. TODO: tune (anyt
 #define BODY_BDOT_GAIN 2e5f
 #endif
 const float BDOT_GAIN = BODY_BDOT_GAIN;
+#ifdef ADCS_GAIN_OVERRIDE
+float bdot_gain_used = BODY_BDOT_GAIN; // host Monte Carlo only (adcs-plant-sim), see body.h. Never in flight.
+#define BDOT_GAIN_USED bdot_gain_used
+#else
+#define BDOT_GAIN_USED BDOT_GAIN
+#endif
 const float* Imax = NULLPTR;                     // NULLPTR uses hardware defaults (see moments2currents.c)
 
 // Filter tuning. Measurement vectors are unit vectors, so R is in (unit vector)^2.
@@ -126,6 +132,17 @@ static float bdot_prev_mag[3];            // last clean sample (T, body)
 static bool bdot_prev_valid = false;
 static float bdot_elapsed_s = 0.0f;       // time since bdot_prev_mag was taken
 static float bdot_moment[3];              // dipole held between samples (A m^2)
+// Magnetometer vs gyro check (BODY_MAGGYRO_*). Its own reference sample: bdot_prev_mag is dropped
+// when the magnetometer is declared bad, but this check must keep running to see it recover.
+static float maggyro_prev[3];             // last sample that passed the other magnetometer checks (T, body)
+static bool maggyro_prev_valid = false;
+static unsigned int maggyro_streak = 0;   // consecutive B-dot cycles judged inconsistent
+// B-dot spin-up detector (BODY_SPINUP_*)
+static unsigned int spinup_cycles = 0;    // B-dot cycles in the current window
+static unsigned int spinup_n = 0;         // of those, cycles that went into the mean
+static float spinup_sum = 0.0f;           // sum of |gyro| over those cycles (rad/s)
+static float spinup_prev_mean = 0.0f;     // previous window's mean |gyro| (rad/s)
+static bool spinup_prev_valid = false;
 // Sensor sanity state (stuck = bit-identical repeats; see BODY_SENSOR_STUCK_TICKS)
 static float gyro_last_raw[3], mag_last_raw[3], pd_last_raw[NUM_DIODES];
 static unsigned int gyro_repeat_ticks = 0, mag_repeat_ticks = 0, pd_repeat_ticks[NUM_DIODES];
@@ -153,6 +170,20 @@ static void reset_bdot_cycle(void) {
     bdot_elapsed_s = 0.0f;
     memset(bdot_prev_mag, 0, sizeof(bdot_prev_mag));
     memset(bdot_moment, 0, sizeof(bdot_moment));
+    // The consistency check compares consecutive B-dot samples, so it starts over with the cycle
+    maggyro_prev_valid = false;
+    maggyro_streak = 0;
+}
+
+/* Start the spin-up comparison over (the latched flag is NOT touched here). Used when the windows
+ * would mix unrelated stretches: at the hand-off to pointing, and when the coil configuration changes. */
+static void spinup_track_reset(void) {
+    spinup_cycles = 0;
+    spinup_n = 0;
+    spinup_sum = 0.0f;
+    spinup_prev_mean = 0.0f;
+    spinup_prev_valid = false;
+    rejects.bdot_spinup_rising = 0;
 }
 
 static void magcal_reset(void);
@@ -197,7 +228,8 @@ void body_reset(void) {
     gyro_ref_valid = false;
     gyro_step_ticks = 0;
     gate_streak = 0;
-    memset(&rejects, 0, sizeof(rejects));
+    memset(&rejects, 0, sizeof(rejects)); // also clears the latched spin-up flag
+    spinup_track_reset();
     magcal_reset();
     for (int i = 0; i < 3; i++) {
         coil_sign[i] = 1.0f;
@@ -260,6 +292,8 @@ bool body_get_covariance_diag(float* diag6) {
 }
 
 int body_get_filter_resets(void) { return filter_resets; }
+
+bool body_bdot_spinup_detected(void) { return rejects.bdot_spinup != 0u; }
 
 static void zero_currents(float* output_currents) { memcpy(output_currents, ZERO3, sizeof(ZERO3)); }
 
@@ -517,9 +551,25 @@ static void magcal_update(const float* mag_T, float b_ref_norm_T) {
 
 /* ---------------- magnetorquer configuration ---------------- */
 void body_set_coil_config(const float* sign, const bool* enabled) {
+    bool changed = false;
     for (int i = 0; i < 3; i++) {
-        if (sign != NULLPTR) coil_sign[i] = sign[i] < 0.0f ? -1.0f : 1.0f;
-        if (enabled != NULLPTR) coil_enabled[i] = enabled[i];
+        if (sign != NULLPTR) {
+            float s = sign[i] < 0.0f ? -1.0f : 1.0f;
+            changed = changed || (s < 0.0f) != (coil_sign[i] < 0.0f); // signs are exactly +-1
+
+            coil_sign[i] = s;
+        }
+        if (enabled != NULLPTR) {
+            changed = changed || enabled[i] != coil_enabled[i];
+            coil_enabled[i] = enabled[i];
+        }
+    }
+    // A new configuration is a new experiment: forget the spin-up verdict and the rate history it was
+    // based on, so the flag only comes back if the new configuration spins up too. Re-applying the same
+    // configuration (after every reset) must not hide a real spin-up, so it changes nothing.
+    if (changed) {
+        rejects.bdot_spinup = 0u;
+        spinup_track_reset();
     }
 }
 
@@ -632,6 +682,89 @@ static bool mag_stuck(const float* mag) {
     bool stuck = repeat_check(mag, mag_last_raw, 3, &mag_repeat_ticks);
     if (stuck) rejects.mag_stuck++;
     return stuck;
+}
+
+/**
+ * Magnetometer vs gyro, once per B-dot cycle (see BODY_MAGGYRO_*). Call on the sample tick with the
+ * magnetometer's verdict from the other checks (mag_ok_so_far). Returns true when the magnetometer
+ * must be treated as invalid this cycle: for BODY_MAGGYRO_MISMATCH_CYCLES cycles in a row the gyro
+ * said the field direction should turn by at least BODY_MAGGYRO_MIN_RATE_RAD_S, and the magnetometer
+ * turned by less than BODY_MAGGYRO_FROZEN_FRAC of that.
+ *
+ *   measured turn rate:  |B_k - B_k-1| / (elapsed * |B_k|)       (rad/s, chord over one cycle)
+ *   predicted turn rate: |omega x B_k / |B_k||                   (rad/s, raw gyro incl. bias)
+ *
+ * A cycle that can't be judged (bad gyro, no fresh reference, predicted rate too low) restarts the
+ * count, so this check never invalidates a magnetometer at low rates: there a frozen magnetometer is
+ * only caught by the bit-identical stuck check (and, with an orbit, the |B| check).
+ */
+static bool mag_gyro_check(const float* mag, bool mag_ok_so_far, const float* gyro, bool gyro_valid,
+                           bool ref_fresh, float elapsed_s) {
+    bool judged = false, consistent = true;
+    if (mag_ok_so_far && gyro_valid && ref_fresh && maggyro_prev_valid && elapsed_s > 0.0f) {
+        float b_norm = l2_norm(mag, 3);
+        float dB[3] = {mag[0] - maggyro_prev[0], mag[1] - maggyro_prev[1], mag[2] - maggyro_prev[2]};
+        float wxb[3];
+        cross(gyro, mag, wxb);
+        if (b_norm > 0.0f) {
+            float measured = l2_norm(dB, 3) / (elapsed_s * b_norm);
+            float predicted = l2_norm(wxb, 3) / b_norm;
+            if (isfinite(measured) && isfinite(predicted) && predicted > BODY_MAGGYRO_MIN_RATE_RAD_S) {
+                judged = true;
+                consistent = measured >= BODY_MAGGYRO_FROZEN_FRAC * predicted;
+            }
+        }
+    }
+    if (judged && !consistent) {
+        if (maggyro_streak < UINT_MAX) maggyro_streak++;
+    } else {
+        maggyro_streak = 0;
+    }
+    // Keep the reference moving whenever the other checks passed, even if this check fails: a frozen
+    // magnetometer that comes back to life then shows up as consistent on the very next cycle.
+    if (mag_ok_so_far) {
+        memcpy(maggyro_prev, mag, sizeof(maggyro_prev));
+        maggyro_prev_valid = true;
+    } else {
+        maggyro_prev_valid = false;
+    }
+    bool bad = maggyro_streak >= BODY_MAGGYRO_MISMATCH_CYCLES;
+    if (bad) rejects.mag_gyro_mismatch++;
+    return bad;
+}
+
+/**
+ * B-dot spin-up detector, once per B-dot cycle while detumbling (see BODY_SPINUP_*).
+ * bdot_driving: B-dot computed a dipole this cycle (fresh clean samples); only those cycles say
+ * anything about what B-dot is doing to the rate. Latches rejects.bdot_spinup; never changes control.
+ */
+static void spinup_track(const float* gyro, bool gyro_valid, bool bdot_driving) {
+    spinup_cycles++;
+    if (gyro_valid && bdot_driving) {
+        spinup_sum += l2_norm(gyro, 3);
+        spinup_n++;
+    }
+    if (spinup_cycles < BODY_SPINUP_WINDOW_CYCLES) return;
+
+    // End of a window: compare its mean |gyro| with the previous window's
+    if (spinup_n >= BODY_SPINUP_WINDOW_CYCLES / 2u) {
+        float mean = spinup_sum / (float)spinup_n;
+        if (spinup_prev_valid && mean > spinup_prev_mean + BODY_SPINUP_MIN_RISE_RAD_S) {
+            if (rejects.bdot_spinup_rising < UINT_MAX) rejects.bdot_spinup_rising++;
+        } else {
+            rejects.bdot_spinup_rising = 0;
+        }
+        if (rejects.bdot_spinup_rising >= BODY_SPINUP_WINDOWS) rejects.bdot_spinup = 1u;
+        spinup_prev_mean = mean;
+        spinup_prev_valid = true;
+    } else {
+        // Too little data (B-dot mostly idle, or the gyro was out): no trend can be claimed across it
+        spinup_prev_valid = false;
+        rejects.bdot_spinup_rising = 0;
+    }
+    spinup_cycles = 0;
+    spinup_n = 0;
+    spinup_sum = 0.0f;
 }
 
 /**
@@ -884,9 +1017,10 @@ static void body_core(const float* last_magnetometer_measurements, // 1x3, body
         return;
     }
 
-    // Detumble-only mode (ground command): drop out of pointing and stay in B-dot
+    // Detumble-only mode (ground command): drop out of pointing and stay in B-dot. Commanded, not a
+    // failure, so it is not counted in filter_resets (body_get_filter_resets reports only faults).
     if (pointing && detumble_only) {
-        reset_filter_to_detumble();
+        clear_filter_state();
         return;
     }
 
@@ -911,8 +1045,15 @@ static void body_core(const float* last_magnetometer_measurements, // 1x3, body
         bool sample_tick = bdot_tick == BODY_BDOT_PERIOD_TICKS;
         if (sample_tick) {
             // A reference older than two cycles (ticks skipped by early returns) is too stale
-            bool prev_fresh = bdot_prev_valid
-                              && bdot_elapsed_s <= 2.0f * (float)BODY_BDOT_PERIOD_TICKS * dt;
+            bool ref_fresh = bdot_elapsed_s <= 2.0f * (float)BODY_BDOT_PERIOD_TICKS * dt;
+            bool prev_fresh = bdot_prev_valid && ref_fresh;
+            // Frozen-but-flickering magnetometer: the gyro says the field should be turning, it isn't.
+            // Treated like any other bad sample from here on (no dipole, no hand-off, no hard-iron update).
+            if (mag_gyro_check(magnetometer_measurements, mag_valid, gyro_measurements, gyro_valid, ref_fresh,
+                               bdot_elapsed_s)) {
+                mag_valid = false;
+            }
+            bool bdot_driving = mag_valid && prev_fresh; // B-dot computes a dipole this cycle
             if (mag_valid) {
                 if (prev_fresh) {
                     float dbdt[3];
@@ -920,7 +1061,7 @@ static void body_core(const float* last_magnetometer_measurements, // 1x3, body
                         dbdt[i] = (magnetometer_measurements[i] - bdot_prev_mag[i]) / bdot_elapsed_s;
                     }
                     update_dbdt_filt(dbdt);
-                    Bdot(magnetometer_measurements, bdot_prev_mag, BDOT_GAIN, bdot_elapsed_s, bdot_moment);
+                    Bdot(magnetometer_measurements, bdot_prev_mag, BDOT_GAIN_USED, bdot_elapsed_s, bdot_moment);
                 } else {
                     memset(bdot_moment, 0, sizeof(bdot_moment));
                 }
@@ -932,6 +1073,8 @@ static void body_core(const float* last_magnetometer_measurements, // 1x3, body
                 memset(bdot_moment, 0, sizeof(bdot_moment));
             }
             bdot_elapsed_s = 0.0f;
+            // Is B-dot spinning us up (reversed coil)? Telemetry only.
+            spinup_track(gyro_measurements, gyro_valid, bdot_driving);
         }
 
         // Clean sample: feed the hard-iron calibration (at most every BODY_MAGCAL_MIN_TICKS)
@@ -969,6 +1112,8 @@ static void body_core(const float* last_magnetometer_measurements, // 1x3, body
                 attitude_initialized = true;
                 pointing = true;
                 pointing_tick = 0;
+                // The next B-dot stretch (if any) gets its own spin-up baseline
+                spinup_track_reset();
                 command_zero_moment(output_currents);
                 return; // Start the first filter cycle on the next tick.
             }

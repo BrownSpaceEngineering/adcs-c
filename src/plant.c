@@ -329,6 +329,7 @@ void plant_default_config(plant_config_t* cfg) {
     plant_error_model(0, &cfg->err);
     cfg->faults.spike_t0 = cfg->faults.spike_t1 = INFINITY;
     cfg->faults.mag_bias_step_t = INFINITY;
+    cfg->faults.gyro_bias_step_t = INFINITY;
     cfg->faults.coil_fault_t = INFINITY;
     cfg->faults.gyro_dead_t0 = cfg->faults.gyro_dead_t1 = INFINITY;
     cfg->faults.clock_jump_t0 = cfg->faults.clock_jump_t1 = INFINITY;
@@ -349,6 +350,11 @@ void plant_default_config(plant_config_t* cfg) {
     const int8_t mag_bad[3] = {-1, 2, -3}, gyro_built[3] = {-2, -1, -3};
     memcpy(f->map_bad_mag, mag_bad, sizeof(mag_bad));
     memcpy(f->map_bad_gyro, gyro_built, sizeof(gyro_built));
+    f->coil_cfg_t0 = f->coil_cfg_t1 = INFINITY;
+    f->coil_cfg = 0x07; /* as built */
+    f->override_t = INFINITY;
+    f->override_kind = 1;
+    f->override_min = 30.0;
     f->dt_fault_t0 = f->dt_fault_t1 = INFINITY;
     f->dt_scale = 1.0;
     f->tle_bad_t = INFINITY;
@@ -397,12 +403,13 @@ int plant_init(plant_t* p, const plant_config_t* cfg) {
 
 void plant_shift_fault_times(plant_config_t* cfg, double t) {
     plant_faults_t* f = &cfg->faults;
-    double* ts[] = {&f->spike_t0, &f->spike_t1, &f->mag_bias_step_t, &f->coil_fault_t, &f->gyro_dead_t0,
+    double* ts[] = {&f->spike_t0, &f->spike_t1, &f->mag_bias_step_t, &f->gyro_bias_step_t, &f->coil_fault_t, &f->gyro_dead_t0,
                     &f->gyro_dead_t1, &f->clock_jump_t0, &f->clock_jump_t1, &f->time_invalid_t0, &f->time_invalid_t1,
                     &f->detumble_only_t0, &f->detumble_only_t1, &f->mag_dead_t0, &f->mag_dead_t1, &f->mag_stuck_t0,
                     &f->mag_stuck_t1, &f->gyro_stuck_t0, &f->gyro_stuck_t1, &f->pd_dead_t0, &f->pd_dead_t1,
                     &f->pd_stuck_t0, &f->pd_stuck_t1, &f->pd_rail_t0, &f->pd_rail_t1, &f->reboot_t, &f->map_bad_t0,
-                    &f->map_bad_t1, &f->dt_fault_t0, &f->dt_fault_t1, &f->tle_bad_t, &cfg->kick_t_s};
+                    &f->map_bad_t1, &f->dt_fault_t0, &f->dt_fault_t1, &f->tle_bad_t, &cfg->kick_t_s,
+                    &f->coil_cfg_t0, &f->coil_cfg_t1, &f->override_t};
     for (size_t i = 0; i < sizeof(ts) / sizeof(ts[0]); i++) *ts[i] += t; /* Inf stays Inf (off) */
 }
 
@@ -467,6 +474,21 @@ void plant_sense(plant_t* p, plant_body_inputs_t* in) {
         in->map_event = 2;
         p->map_state = 2;
     }
+    /* coil-config uplinks: coil_cfg at coil_cfg_t0, the as-built configuration at coil_cfg_t1 */
+    if (p->coil_cfg_state == 0 && p->t >= F->coil_cfg_t0) {
+        in->coil_event = 1;
+        in->coil_cfg = F->coil_cfg;
+        p->coil_cfg_state = 1;
+    } else if (p->coil_cfg_state == 1 && p->t >= F->coil_cfg_t1) {
+        in->coil_event = 2;
+        in->coil_cfg = 0x07;
+        p->coil_cfg_state = 2;
+    }
+    if (!p->override_done && p->t >= F->override_t) {
+        in->override_kind = F->override_kind;
+        in->override_min = (int)lround(F->override_min);
+        p->override_done = true;
+    }
     in->time_valid = !(p->t >= p->cfg.faults.time_invalid_t0 && p->t < p->cfg.faults.time_invalid_t1);
     in->detumble_only = p->t >= p->cfg.faults.detumble_only_t0 && p->t < p->cfg.faults.detumble_only_t1;
     /* clock_jump_days = nan: the flight clock reads garbage (NaN fraction of day) in the window */
@@ -519,7 +541,11 @@ void plant_sense(plant_t* p, plant_body_inputs_t* in) {
         for (int j = 0; j < 3; j++) mag[i] += p->cfg.mag_coil_coupling[i][j] * p->coil_I[j];
     }
 
-    /* ---- gyro: bias random walk + white noise ---- */
+    /* ---- gyro: bias random walk + white noise (+ a one-time bias step: thermal / radiation) ---- */
+    if (!p->gyro_step_done && p->t >= F->gyro_bias_step_t) {
+        for (int i = 0; i < 3; i++) p->gyro_bias[i] += F->gyro_bias_step[i];
+        p->gyro_step_done = true;
+    }
     double gyro[3];
     for (int i = 0; i < 3; i++) {
         p->gyro_bias[i] += e.sigma_rrw * sqrt(PLANT_DT) * randn(p);
@@ -695,36 +721,77 @@ void plant_get_truth(const plant_t* p, plant_truth_t* truth) {
     truth->tle_fit_resid_m = p->tle_fit_resid_m;
 }
 
+/* Coil configuration from TEL_ADCS_COIL_* bits (bits 0-2 enabled, 3-5 reversed), as PVDXos set_coil_config_bits() */
+static void set_coil_bits(int bits) {
+    float sign[3];
+    bool on[3];
+    for (int i = 0; i < 3; i++) {
+        on[i] = (bits >> i) & 1;
+        sign[i] = ((bits >> (3 + i)) & 1) ? -1.0f : 1.0f;
+    }
+    body_set_coil_config(sign, on);
+}
+
 void plant_call_body(const plant_body_inputs_t* in, float* currents) {
     /* Like the flight software (PVDXos adcs_task.c): an uplinked TLE stays pending, and is handed to body()
      * every step, until body() has accepted or rejected it (its counters change). While time_valid is false
      * body() leaves it untouched, so it is adopted once the clock is trusted again. */
     static float pending[6];
     static bool pending_valid = false;
+    /* Ground configuration, as adcs_task.c keeps it: maps and coils survive a reboot (MRAM) and are set again
+     * after body_reset(); an override is RAM only (a reboot ends it) and times itself out */
+    static bool have_cfg = false;
+    static int8_t cfg_mag[3], cfg_gyro[3];
+    static int cfg_coils = 0x07;
+    static int override_kind = 0;
+    static double override_left_s = 0.0;
     if (in->reboot) {
         body_reset(); /* warm restart: RAM state gone, including anything uplinked but not yet adopted */
         pending_valid = false;
+        override_kind = 0;
+        if (have_cfg) {
+            body_set_sensor_maps(cfg_mag, cfg_gyro);
+            set_coil_bits(cfg_coils);
+        }
     }
-    if (in->map_event == 1) {
-        body_set_sensor_maps(in->map_mag, in->map_gyro);
-    } else if (in->map_event == 2) {
-        int8_t m[3], g[3];
-        sensor_map_to_codes(&MAG_SENSOR_TO_BODY, m);
-        sensor_map_to_codes(&GYRO_SENSOR_TO_BODY, g);
-        body_set_sensor_maps(m, g);
+    if (in->map_event != 0 || in->coil_event != 0) {
+        if (in->map_event == 1) {
+            body_set_sensor_maps(in->map_mag, in->map_gyro);
+        } else if (in->map_event == 2) {
+            int8_t m[3], g[3];
+            sensor_map_to_codes(&MAG_SENSOR_TO_BODY, m);
+            sensor_map_to_codes(&GYRO_SENSOR_TO_BODY, g);
+            body_set_sensor_maps(m, g);
+        }
+        if (in->coil_event != 0) set_coil_bits(in->coil_cfg);
+        body_get_sensor_maps(cfg_mag, cfg_gyro);
+        float sign[3];
+        bool on[3];
+        body_get_coil_config(sign, on);
+        cfg_coils = 0;
+        for (int i = 0; i < 3; i++) cfg_coils |= (on[i] ? 1 << i : 0) | (sign[i] < 0.0f ? 1 << (3 + i) : 0);
+        have_cfg = true;
+    }
+    if (in->override_kind != 0) {
+        override_kind = in->override_kind;
+        override_left_s = 60.0 * in->override_min;
     }
     if (in->has_posn_update) {
         if (!in->no_metadata) body_set_tle_metadata(in->bstar, in->tle_epoch_jd);
         memcpy(pending, in->posn_update, sizeof(pending));
         pending_valid = true;
     }
-    if (in->detumble_only != body_is_detumble_only()) body_set_detumble_only(in->detumble_only);
+    if (override_kind != 0 && override_left_s <= 0.0) override_kind = 0;
+    const bool detumble = in->detumble_only || override_kind == 1;
+    if (detumble != body_is_detumble_only()) body_set_detumble_only(detumble);
     body_sensor_rejects_t before, after;
     body_get_sensor_rejects(&before);
     body(in->last_magnetometer, in->magnetometer, in->gyro, in->photodiodes, pending_valid ? pending : NULLPTR,
          in->unix_time, in->jd_scalar, in->jd_frac, in->time_valid, in->dt, currents);
     body_get_sensor_rejects(&after);
     if (after.tle_accepted != before.tle_accepted || after.tle_rejected != before.tle_rejected) pending_valid = false;
+    if (override_kind == 2) currents[0] = currents[1] = currents[2] = 0.0f; /* coils off, body() still runs */
+    if (override_kind != 0) override_left_s -= PLANT_DT;                   /* the OS tick: real time, not dt */
 }
 
 int plant_fsw_step_host(const plant_body_inputs_t* in, float* currents, void* ctx) {

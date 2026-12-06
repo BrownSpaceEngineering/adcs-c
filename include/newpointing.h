@@ -14,6 +14,10 @@
 #ifndef NEW_PD_KD
 #define NEW_PD_KD 3e5f
 #endif
+#ifdef ADCS_GAIN_OVERRIDE
+// Host Monte Carlo only (adcs-plant-sim): gains used by new_pd(), defaults NEW_PD_KP / NEW_PD_KD. Never in flight.
+extern float new_pd_kp_used, new_pd_kd_used;
+#endif
 extern const float NEW_PD_MAX_DIPOLE[3]; // A*m^2, per body axis
 
 /**

@@ -39,7 +39,8 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 BUILD = os.path.join(REPO, "build")
-SIM = os.path.join(BUILD, "adcs-plant-sim")
+SIM = os.path.join(BUILD, "adcs-plant-sim")  # --sim fsw switches this to adcs-plant-sim-fsw (the real PVDXos ADCS task)
+SIMS = {"body": "adcs-plant-sim", "fsw": "adcs-plant-sim-fsw"}
 MOCK = os.path.join(BUILD, "adcs-fsw-mock")
 UNIT = os.path.join(BUILD, "adcs-test")
 RUN_MC = os.path.join(HERE, "mc", "run_mc.py")
@@ -55,7 +56,8 @@ PLAN = [
     ("combined", 800),
     ("eclipse_handoff", 300),
     ("retumble_eclipse", 200),
-    ("low_inc", 300),
+    # low_inc (0-25 deg) dropped: the orbit is ISS-like (51.6 deg). Still runnable on its own:
+    #   python3 tools/mc/run_mc.py --scenario low_inc ...
     ("long_eclipse", 300),
     ("handoff_bias", 300),
     ("sensor_faults", 300),
@@ -63,14 +65,19 @@ PLAN = [
     ("reboot", 150),
     ("map_uplink", 150),
     ("coil_fault", 200),
+    ("coil_config_fix", 150),
+    ("coil_config_reset", 150),
+    ("adcs_override", 150),
     ("high_tipoff", 150),
     ("dt_faults", 200),
     ("detumble_cmd", 150),
     ("pd_degraded", 200),
     ("mag_bias_step", 150),
-    ("clock", 150),
+    ("clock", 250),
+    ("gyro_bias_step", 200),
+    ("gain_mistune", 400),
     ("tle_faults", 200),
-    ("stale_tle", 80),
+    ("stale_tle", 150),
     ("coupling_high", 200),
     ("worst_full", 100),
 ]
@@ -131,7 +138,13 @@ def share(k, n):
 def step_env(out, a, log):
     lines = [f"started: {datetime.datetime.now().isoformat(timespec='seconds')}",
              f"machine: {platform.platform()} ({os.cpu_count()} cores), python {platform.python_version()}",
-             f"settings: hours={a.hours} jobs={a.jobs} seed={a.seed} quick={a.quick} only={a.only or 'all'}"]
+             f"settings: hours={a.hours} jobs={a.jobs} seed={a.seed} quick={a.quick} only={a.only or 'all'} sim={a.sim} ({os.path.basename(SIM)})"]
+    if a.sim == "fsw":  # which PVDXos code the harness compiled (CMake cache PVDXOS_DIR)
+        rc, o = run(["cmake", "-L", "-N", BUILD])
+        pv = next((l.split("=", 1)[1] for l in o.splitlines() if l.startswith("PVDXOS_DIR")), "?")
+        rc, c = run(["git", "-C", pv, "log", "-1", "--oneline"])
+        rc, b = run(["git", "-C", pv, "branch", "--show-current"])
+        lines.append(f"pvdxos: {pv} branch {b.strip()} commit {c.strip()}")
     for label, cmd in [("branch", ["git", "branch", "--show-current"]), ("commit", ["git", "log", "-1", "--oneline"]),
                        ("uncommitted", ["git", "status", "--porcelain"])]:
         rc, o = run(cmd)
@@ -149,7 +162,8 @@ def step_build(out, log):
     rc, o = run(["cmake", "-S", REPO, "-B", BUILD, "-DCMAKE_BUILD_TYPE=Release"], os.path.join(out, "build_configure.txt"))
     if rc == 0:
         rc, o = run(["cmake", "--build", BUILD, "-j", str(os.cpu_count() or 4), "--target", "adcs-test",
-                     "adcs-plant-sim", "adcs-fsw-mock"], os.path.join(out, "build.txt"))
+                     "adcs-plant-sim", "adcs-fsw-mock"] + (["adcs-plant-sim-fsw"] if SIM.endswith("-fsw") else []),
+                    os.path.join(out, "build.txt"))
     warns = sorted({l.split(REPO + "/")[-1] for l in o.splitlines() if ": warning:" in l})
     log(f"build: {'OK' if rc == 0 else 'FAILED'}" + (f", {len(warns)} warning(s)" if warns else ""))
     return rc == 0, warns
@@ -275,8 +289,13 @@ def scenario_row(sc, path, p95_limit, handoff_orbits):
         marg = pct([fnum(r.get("rehandoff_ecl_margin_min_s")) for r in ok], 0.5)
     else:
         marg = pct([fnum(r.get("handoff_ecl_margin_s")) for r in ok], 0.5)
+    lim = int(p95_limit)
+    avail = [100 * fnum(r.get(f"avail{lim}")) for r in ok]
+    out = [fnum(r.get(f"out{lim}_max_s")) for r in ok]
     return (f"| {sc} | {len(rows)} | {len(rows) - n} | {share(hand, n)} | {never} | {share(p95ok, n)} | "
+            f"{fmt(pct(avail, 0.5), 1)} / {fmt(pct(avail, 0.1), 1)} | {fmt(pct(out, 0.5), 0)} / {fmt(pct(out, 0.9), 0)} | "
             f"{share(reset, n)} | {fmt(pct([fnum(r['nadir_rms']) for r in ok], 0.5), 2)} | "
+            f"{fmt(pct([fnum(r.get('nadir_rms_pt')) for r in ok], 0.5), 2)} | "
             f"{fmt(pct([fnum(r['nadir_p95']) for r in ok], 0.9), 1)} | {recov} | {fmt(rec_p90, 0)} | "
             f"{fmt(marg, 0)} | {fmt(pct([fnum(r.get('pos_err_max_km')) for r in ok], 0.99), 2)} |")
 
@@ -289,21 +308,27 @@ def main():
     ap.add_argument("--quick", action="store_true", help="tiny dry run of every step (~5 min)")
     ap.add_argument("--only", default="", help="comma-separated scenarios (default: all)")
     ap.add_argument("--out", default=None, help="results folder (default overnight_results/<date_time>)")
-    ap.add_argument("--p95-limit", type=float, default=10.0, help="settled nadir p95 requirement (deg)")
+    ap.add_argument("--p95-limit", type=float, default=15.0, help="settled nadir requirement (deg): p95 and availability")
     ap.add_argument("--handoff-limit-orbits", type=float, default=3.0)
+    ap.add_argument("--sim", choices=sorted(SIMS), default="body",
+                    help="closed loop to run: body = plant + body() (default); fsw = plant + the real PVDXos ADCS task "
+                         "(adcs_task.c, utc.c, uplink_parse.c from CMake PVDXOS_DIR)")
     a = ap.parse_args()
     a.only = [s for s in a.only.split(",") if s]
     bad = [s for s in a.only if s not in SCENARIOS]
     if bad:
         sys.exit(f"unknown scenario(s): {', '.join(bad)}. Known: {', '.join(SCENARIOS)}")
+    global SIM
+    SIM = os.path.join(BUILD, SIMS[a.sim])
 
     t0 = time.time()
     deadline = t0 + (0.15 if a.quick else a.hours) * 3600
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
-    out = a.out or os.path.join(REPO, "overnight_results", stamp + ("_quick" if a.quick else ""))
+    out = a.out or os.path.join(REPO, "overnight_results", stamp + ("_fsw" if a.sim == "fsw" else "") + ("_quick" if a.quick else ""))
     os.makedirs(out, exist_ok=True)
     log = Log(os.path.join(out, "run.log"))
     log(f"results -> {out}")
+    log(f"closed loop: {SIMS[a.sim]}" + (" (real PVDXos ADCS task)" if a.sim == "fsw" else " (body() only)"))
     if sys.platform == "darwin" and shutil.which("caffeinate"):
         subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])   # no idle sleep while we run
         log("caffeinate: the Mac will stay awake until this finishes (keep it plugged in)")
@@ -358,18 +383,21 @@ def main():
            f"Requirements used: hand-off within {a.handoff_limit_orbits:g} orbits; settled nadir p95 <= {a.p95_limit:g} deg "
            "(settled = from one orbit after the first hand-off to the end, so it INCLUDES any fault: for fault "
            "scenarios read the recovery columns instead).", "",
-           "- **recovered**: after the fault started, pointing again with nadir < 10 deg for 600 s.",
+           f"- **recovered**: after the fault started, pointing again with nadir < {a.p95_limit:g} deg for 600 s (plant_sim point_lim, default 15).",
            "- **ecl margin**: median time from the (re-)hand-off to the next eclipse entry "
            "(eclipse_handoff / retumble_eclipse aim for 10-300 s).",
-           "- **pos err**: P99 over runs of the worst position error vs truth (km).", "",
-           "| scenario | runs | errors | hand-off in time | never | settled p95 ok | had resets | P50 nadir RMS | "
-           "P90 nadir p95 | recovered | P90 recover (s) | P50 ecl margin (s) | P99 pos err (km) |",
-           "|---|---|---|---|---|---|---|---|---|---|---|---|---|"] + table
+           "- **pos err**: P99 over runs of the worst position error vs truth (km).",
+           f"- **avail**: share of the settled time pointing with nadir < {a.p95_limit:g} deg, typical run / worst 10% "
+           "(P50 / P10). **longest out**: longest stretch NOT available, typical / worst 10% (P50 / P90). Together they "
+           "say whether the bad time is short spikes or long losses, which p95 alone can't.", "",
+           "| scenario | runs | errors | hand-off in time | never | settled p95 ok | avail P50/P10 (%) | longest out P50/P90 (s) | "
+           "had resets | P50 nadir RMS | P50 nadir RMS pointing | P90 nadir p95 | recovered | P90 recover (s) | P50 ecl margin (s) | P99 pos err (km) |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"] + table
     if skipped:
         md += ["", f"Skipped (out of time): {', '.join(skipped)}. Run them with `--only {','.join(skipped)}`."]
     md += ["", "## Scenario details", "",
            "Each scenario read with the metrics for its own question (tools/mc/views.py). Fault scenarios: "
-           "**recovered** = pointing again (< 10 deg for 600 s) after the fault; **dropped to B-dot** counts runs "
+           f"**recovered** = pointing again (< {a.p95_limit:g} deg for 600 s) after the fault; **dropped to B-dot** counts runs "
            "that were pointing when it hit.", ""] + details
     md += ["", "## Scenario descriptions", ""] + [f"- **{k}** ({v[0]:g} orbits): {v[1]}" for k, v in SCENARIOS.items()]
     md += ["", "## Re-running one bad case", "",

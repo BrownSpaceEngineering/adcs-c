@@ -1,4 +1,13 @@
 #include "include/newpointing.h"
+
+#ifdef ADCS_GAIN_OVERRIDE
+float new_pd_kp_used = NEW_PD_KP, new_pd_kd_used = NEW_PD_KD;
+#define PD_KP_USED new_pd_kp_used
+#define PD_KD_USED new_pd_kd_used
+#else
+#define PD_KP_USED NEW_PD_KP
+#define PD_KD_USED NEW_PD_KD
+#endif
 #include "include/laextension.h"
 #include "include/quat.h"
 #include <math.h>
@@ -60,7 +69,7 @@ bool new_pd(const float* r_eci, const float* v_eci, const float* q_b2eci, const 
     cross(z_current_body, nadir_body, z_cross_nadir);
     float torque_cmd[3];
     for (int i = 0; i < 3; i++) {
-        torque_cmd[i] = NEW_PD_KP * z_cross_nadir[i] - NEW_PD_KD * w_orbital2body_in_body[i];
+        torque_cmd[i] = PD_KP_USED * z_cross_nadir[i] - PD_KD_USED * w_orbital2body_in_body[i];
     }
 
     // m = cross(b_body, torque_cmd); m = max(-maxdipole, min(m, maxdipole))
