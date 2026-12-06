@@ -4,7 +4,6 @@
 #include "include/plant_args.h"
 #include "include/newpointing.h"
 #include <math.h>
-#include <stdio.h> /* snprintf */
 #include <stdlib.h>
 #include <string.h>
 
@@ -14,6 +13,14 @@
 #ifdef ADCS_GAIN_OVERRIDE
 #include "include/body.h"
 #endif
+
+/* Copies at most n characters of src into key (size 64), NUL-terminated. Not via stdio: on the board, newlib's
+ * formatted output would need file-system syscalls the firmware doesn't have. */
+static void copy_key(char* key, const char* src, size_t n) {
+    if (n > 63) n = 63;
+    memcpy(key, src, n);
+    key[n] = '\0';
+}
 
 static int parse_vec(const char* s, double* out, int n) {
     char* end;
@@ -193,10 +200,11 @@ int plant_args_parse(int argc, const char* const* argv, plant_config_t* cfg, pla
                 if (bad_key != NULL) *bad_key = "(too many positional arguments)";
                 return -1;
             }
-            snprintf(key, sizeof(key), "%s", positional[npos++]);
+            copy_key(key, positional[npos], strlen(positional[npos]));
+            npos++;
             val = argv[a];
         } else {
-            snprintf(key, sizeof(key), "%.*s", (int)(eq - argv[a]), argv[a]);
+            copy_key(key, argv[a], (size_t)(eq - argv[a]));
             val = eq + 1;
         }
         if (apply_run_kv(key, val, o)) {
@@ -211,7 +219,7 @@ int plant_args_parse(int argc, const char* const* argv, plant_config_t* cfg, pla
         const char* eq = strchr(argv[a], '=');
         if (eq == NULL) continue;
         char key[64];
-        snprintf(key, sizeof(key), "%.*s", (int)(eq - argv[a]), argv[a]);
+        copy_key(key, argv[a], (size_t)(eq - argv[a]));
         if (apply_truth_kv(key, eq + 1, cfg)) {
             if (bad_key != NULL) *bad_key = argv[a];
             return -1;
