@@ -127,9 +127,14 @@ def draw(i, base_seed):
     J = draw_inertia(rng)
     p["J"] = [J[0][0], J[1][1], J[2][2], J[0][1], J[0][2], J[1][2]]
 
-    # orbit. ASSUMPTION: rideshare SSO/ISS-like LEO; replace with the launch provider's range.
-    p["alt_km"] = u(rng, 450, 650)
-    p["inc_deg"] = u(rng, 45, 98)
+    # orbit. ASSUMPTION: ISS deployment, so the ISS inclination 51.6 deg; +-0.5 deg is a small allowance (the
+    # ISS itself holds 51.64 deg, ISS-deployed CubeSats keep it), not a measured spread. Replace with the launch
+    # provider's value once known. (Low inclination is no longer a case we plan for; the low_inc scenario is
+    # kept but not in the overnight plan.)
+    # ASSUMPTION: altitude unknown (rideshare not fixed), so a broad 380-650 km, wide enough to include an ISS
+    # deployment (~400-420 km). Lower = more drag = TLEs age faster.
+    p["alt_km"] = u(rng, 380, 650)
+    p["inc_deg"] = u(rng, 51.1, 52.1)
     p["raan_deg"] = u(rng, 0, 360)
     p["argp_deg"] = u(rng, 0, 360)
     p["ma_deg"] = u(rng, 0, 360)
@@ -290,6 +295,12 @@ def f_mag_bias_step(rng, t0):
     return {"mag_bias_step_t": t0, "mag_bias_step": [u(rng, -3e-6, 3e-6) for _ in range(3)]}   # new hard iron
 
 
+def f_gyro_bias_step(rng, t0):
+    # sudden gyro bias jump (thermal / radiation), random direction, 0-10 mrad/s (0-0.57 deg/s): up to ~1.5x the
+    # datasheet 3-sigma turn-on offset (6.98 mrad/s per axis)
+    return {"gyro_bias_step_t": t0, "gyro_bias_step": unit_scaled(rng, u(rng, 0.0, 10e-3))}
+
+
 def f_spikes(rng, t0):
     return {"spike_t0": t0, "spike_t1": t0 + u(rng, 600, 2 * ORBIT_S),
             "mag_spike_p": u(rng, 1e-3, 1e-2), "gyro_spike_p": u(rng, 1e-3, 1e-2)}
@@ -306,6 +317,40 @@ def f_map(rng, t0):
     return {"map_bad_t0": t0, "map_bad_t1": t0 + u(rng, 1800, 2 * ORBIT_S), "map_bad_mag": mag, "map_bad_gyro": gyro}
 
 
+def coil_bits(gain):
+    """TEL_ADCS_COIL_* bits (0-2 enabled, 3-5 reversed) for a per-axis gain: 1 healthy, -1 reversed, 0 open"""
+    b = 0
+    for j, g in enumerate(gain):
+        b |= (1 << j) if g != 0 else 0
+        b |= (1 << (3 + j)) if g < 0 else 0
+    return b
+
+
+def f_coil_config_fix(rng, t0):
+    """A real coil fault, then the ground uplinks the matching coil configuration (SET_ADCS_CONFIG) 0.5 h-2 orbits
+    later. 30% of runs then reboot, so the configuration has to come back from MRAM."""
+    f = f_coil(rng, t0)
+    f["coil_cfg_t0"] = t0 + u(rng, 1800, 2 * ORBIT_S)
+    f["coil_cfg"] = coil_bits(f["coil_gain"])
+    if rng.random() < 0.3:
+        f["reboot_t"] = f["coil_cfg_t0"] + u(rng, 600, ORBIT_S)
+        f["reboot_uplink_delay_s"] = u(rng, 300, 3600)
+    return f
+
+
+def f_coil_config_reset(rng, t0):
+    """Healthy coils, but the ground uplinks a WRONG coil configuration (one axis reversed or switched off by mistake),
+    then resets to the as-built one (all +1, on) 0.5 h-2 orbits later."""
+    g = [1.0, 1.0, 1.0]
+    g[rng.randrange(3)] = rng.choice((-1.0, 0.0))
+    return {"coil_cfg_t0": t0, "coil_cfg": coil_bits(g), "coil_cfg_t1": t0 + u(rng, 1800, 2 * ORBIT_S)}
+
+
+def f_override(rng, t0):
+    """A timed ground override (ADCS_OVERRIDE): B-dot only or coils off, for 5-90 min; flight software ends it"""
+    return {"override_t": t0, "override_kind": rng.choice((1, 2)), "override_min": round(u(rng, 5, 90))}
+
+
 def f_detumble_cmd(rng, t0):
     return {"detumble_only_t0": t0, "detumble_only_t1": t0 + u(rng, 30, 1800)}
 
@@ -317,14 +362,24 @@ def f_dt(rng, t0):
 
 
 def f_clock(rng, t0):
-    if rng.random() < 0.5:
-        days = rng.choice((-1, 1)) * math.exp(u(rng, math.log(0.01), math.log(400)))   # 15 min .. 400 days
-        return {"clock_jump_t0": t0, "clock_jump_t1": t0 + u(rng, 60, 3600), "clock_jump_days": days}
-    return {"time_invalid_t0": t0, "time_invalid_t1": t0 + u(rng, 60, 3600)}
+    # The clock is off by clock_jump_days from t0 to t1. body() has no jump check: only jumps outside the
+    # -2/+50 day TLE window are caught. 40% small jumps 1 s-15 min, 30% big jumps 15 min-400 days, 30% time
+    # marked invalid.
+    r = rng.random()
+    sign = rng.choice((-1, 1))
+    t1 = t0 + u(rng, 60, 3600)
+    if r < 0.4:
+        return {"clock_jump_t0": t0, "clock_jump_t1": t1,
+                "clock_jump_days": sign * math.exp(u(rng, math.log(1.0), math.log(900.0))) / 86400.0}
+    if r < 0.7:
+        return {"clock_jump_t0": t0, "clock_jump_t1": t1,
+                "clock_jump_days": sign * math.exp(u(rng, math.log(900.0 / 86400.0), math.log(400)))}
+    return {"time_invalid_t0": t0, "time_invalid_t1": t1}
 
 
 SENSOR_FAULTS = [f_mag_dead, f_mag_stuck, f_gyro_dead, f_gyro_stuck, f_pd_dead, f_pd_stuck, f_pd_rail, f_spikes]
-ALL_FAULTS = SENSOR_FAULTS + [f_kick, f_coil, f_mag_bias_step, f_reboot, f_map, f_detumble_cmd, f_dt, f_clock]
+ALL_FAULTS = SENSOR_FAULTS + [f_kick, f_coil, f_mag_bias_step, f_gyro_bias_step, f_reboot, f_map, f_detumble_cmd,
+                              f_dt, f_clock]
 
 
 def merge_faults(rng, gens, t0_fn):
@@ -353,7 +408,7 @@ def sc_low_inc(rng, p):
 
 
 def sc_long_eclipse(rng, p):
-    jd = 2460676.5 + p["epoch_offset_days"]
+    jd = 2461406.5 + p["epoch_offset_days"]   # 2027-01-01, as plant_sim.c
     for _ in range(2000):                   # pick the orbit plane so the sun is nearly in it (|beta| < 5 deg)
         raan = u(rng, 0, 360)
         if abs(beta_deg(p["inc_deg"], raan, jd)) < 5.0:
@@ -420,7 +475,8 @@ def sc_tle_faults(rng, p):
 
 def sc_stale_tle(rng, p):
     p["uplink_days"] = 30.0                 # no refresh during the run
-    return {"tle_age_days": u(rng, 0, 14), "drag_bc": u(rng, 0.005, 0.02), "rho_scale": u(rng, 0.5, 3.0)}
+    # 0-60 days: both sides of the 50-day TLE window (BODY_CLOCK_MAX_AFTER_EPOCH_DAYS)
+    return {"tle_age_days": u(rng, 0, 60), "drag_bc": u(rng, 0.005, 0.02), "rho_scale": u(rng, 0.5, 3.0)}
 
 
 def sc_coupling_high(rng, p):
@@ -434,6 +490,14 @@ def sc_handoff_bias(rng, p):
     # in magnitude, and the rest of the range shows how much margin is left before bias blocks hand-off.
     p["gyro_bias0"] = unit_scaled(rng, u(rng, 0.0, 20e-3))
     return {}
+
+
+def sc_gain_mistune(rng, p):
+    # The gains were picked in simulation, never tuned on hardware: each one off by up to 4x either way
+    # (log-uniform 1/4-4, independent, so the kd/kp balance changes too). Host build only (ADCS_GAIN_OVERRIDE).
+    lo, hi = math.log(0.25), math.log(4.0)
+    return {"kp_scale": math.exp(u(rng, lo, hi)), "kd_scale": math.exp(u(rng, lo, hi)),
+            "bdot_scale": math.exp(u(rng, lo, hi))}
 
 
 def sc_worst_full(rng, p):
@@ -465,16 +529,23 @@ SCENARIOS = {
     "reboot": (8, "warm restart (body_reset) while pointing, TLE re-sent 5 min-2 h later", armed(f_reboot)),
     "map_uplink": (8, "wrong sensor map uplinked while pointing, fixed 0.5-3 h later", armed(f_map)),
     "coil_fault": (6, "one coil reversed or open, from launch or while pointing", sc_coil_fault),
+    "coil_config_fix": (8, "one coil reversed or open, ground uplinks the matching coil config 0.5 h-2 orbits later "
+                           "(30%: then a reboot, config restored from MRAM)", armed(f_coil_config_fix)),
+    "coil_config_reset": (8, "wrong coil config uplinked while pointing, reset to as-built 0.5 h-2 orbits later",
+                          armed(f_coil_config_reset)),
+    "adcs_override": (6, "ground override while pointing: B-dot only or coils off for 5-90 min", armed(f_override)),
     "detumble_cmd": (6, "ground detumble-only command for 30 s-30 min while pointing", armed(f_detumble_cmd)),
     "dt_faults": (6, "tick jitter / missed ticks / bad dt / wrong timer rate", armed(f_dt)),
     "sensor_faults": (6, "one sensor fault (dead / stuck / spikes / railed diodes)", sc_sensor_faults),
     "pd_degraded": (6, "1-6 photodiodes dead from launch", sc_pd_degraded),
     "mag_bias_step": (8, "hard iron jumps by up to 3 uT per axis while pointing", armed(f_mag_bias_step)),
-    "clock": (6, "clock jump (15 min-400 days) or time marked invalid", armed(f_clock)),
+    "clock": (6, "clock jump 1 s-400 days for 1-60 min, or time marked invalid", armed(f_clock)),
+    "gyro_bias_step": (8, "gyro bias jumps by 0-10 mrad/s while pointing", armed(f_gyro_bias_step)),
     "tle_faults": (6, "one bad TLE uplink (kinds 1-6), with drag", sc_tle_faults),
-    "stale_tle": (16, "TLE 0-14 days old at start, never refreshed, with drag (~1 day run)", sc_stale_tle),
+    "stale_tle": (16, "TLE 0-60 days old at start, never refreshed, with drag (~1 day run)", sc_stale_tle),
     "coupling_high": (6, "coil -> magnetometer coupling 2-10 uT/A", sc_coupling_high),
     "handoff_bias": (6, "gyro bias magnitude 0-20 mrad/s vs the 26 mrad/s (1.5 deg/s) hand-off gate", sc_handoff_bias),
+    "gain_mistune": (6, "pointing PD kp, kd and B-dot gain each x1/4-x4 (untuned on hardware)", sc_gain_mistune),
     "combined": (8, "2-3 faults + 1-3 worst-case noise settings", sc_combined),
     "worst_full": (6, "every worst case at once (pessimistic reference)", sc_worst_full),
 }

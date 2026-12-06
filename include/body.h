@@ -12,6 +12,9 @@ extern float PVD_ECEF[3];
 extern const float DETUMBLING_MAG_THRESHOLD;
 extern const float DETUMBLING_GYRO_THRESHOLD;
 extern const float BDOT_GAIN;
+#ifdef ADCS_GAIN_OVERRIDE
+extern float bdot_gain_used; // host Monte Carlo only: the B-dot gain body() uses (default BDOT_GAIN)
+#endif
 extern const float* Imax;
 extern const float INIT_P[6 * 6];
 extern const float Q_RATE[6 * 6];
@@ -74,7 +77,10 @@ bool body_get_mag_bias(float* bias_T);
  * Per-axis polarity (+1 / -1) and enable, applied to every coil command. Set from the ground
  * (e.g. a wiring error found after launch, or a dead coil). With an axis disabled, the pointing
  * dipole is re-solved on the remaining coils. NOTE: body_reset() restores +1 / all enabled, so flight
- * software must re-apply a stored configuration after every reset. */
+ * software must re-apply a stored configuration after every reset.
+ * A call that really changes the configuration clears the B-dot spin-up flag (rejects.bdot_spinup)
+ * and restarts its tracking, so the ground sees whether the fix worked (if the flag comes back, the
+ * polarity is still wrong). Re-applying the current configuration (e.g. after a reset) changes nothing. */
 void body_set_coil_config(const float* sign, const bool* enabled);
 void body_get_coil_config(float* sign, bool* enabled);
 
@@ -105,10 +111,10 @@ void body_get_sensor_maps(int8_t* mag_codes, int8_t* gyro_codes);
 
 /* Clock plausibility: the time passed to body() must be within this window around the TLE epoch, or the
  * orbit (and with it the WMM field and sun vector) is treated as unusable. A clock that reset to a default
- * date, or a wrong uplinked time, lands far outside it. The TLE side is generous so that a TLE left un-refreshed
- * for weeks keeps pointing (SGP4 error grows ~ km/day, which costs well under a degree at that age). */
+ * date, or a wrong uplinked time, lands far outside it. The TLE side allows a TLE left un-refreshed for weeks to keep
+ * pointing (SGP4 error grows ~ km/day, well under a degree for a few weeks), but no longer than that: 50 days. */
 #define BODY_CLOCK_MAX_BEFORE_EPOCH_DAYS 2.0
-#define BODY_CLOCK_MAX_AFTER_EPOCH_DAYS 120.0
+#define BODY_CLOCK_MAX_AFTER_EPOCH_DAYS 50.0
 
 /* Sensor-check telemetry. Fields are running totals of samples rejected since body_reset() (they
  * only go up; the ground differences consecutive packets), except the *_streak fields, which count
@@ -132,6 +138,20 @@ typedef struct {
      * counts in every mode; returns to 0 on the next good sample. Pointing resets to detumble at
      * BODY_GYRO_FAULT_RESET_TICKS. */
     unsigned int gyro_fail_streak;
+
+    /* B-dot clean samples where the gyro says the field direction should be turning fast but the
+     * magnetometer barely moved (frozen magnetometer, see BODY_MAGGYRO_*). Counted on every B-dot
+     * sample where the magnetometer was treated as invalid for this reason. */
+    unsigned int mag_gyro_mismatch;
+
+    /* B-dot spin-up detector (see BODY_SPINUP_*). bdot_spinup: LATCHED 0/1, set once the body rate
+     * has risen through BODY_SPINUP_WINDOWS windows in a row while B-dot was driving the coils (a
+     * reversed coil pumps energy in instead of out). Cleared only by body_reset() or a real change of
+     * the coil configuration (body_set_coil_config). Control is NOT changed: the ground decides.
+     * bdot_spinup_rising: NOT a total, the current run of consecutive rising windows (0 when the
+     * rate is falling or steady; shows "almost latched" before the flag goes up). */
+    unsigned int bdot_spinup;
+    unsigned int bdot_spinup_rising;
 } body_sensor_rejects_t;
 void body_get_sensor_rejects(body_sensor_rejects_t* out);
 
@@ -153,6 +173,40 @@ void body_get_sensor_rejects(body_sensor_rejects_t* out);
 /* First-order low-pass on the clean-sample dB/dt used by the hand-off check (alpha per B-dot
  * cycle; 0.5 per 1 s cycle is a ~1.4 s time constant). */
 #define BODY_DBDT_FILTER_ALPHA 0.5f
+
+/* ---- Magnetometer vs gyro consistency, B-dot sample ticks only (body.c: mag_gyro_check) ----
+ * In the body frame dB/dt = -omega x B + (orbital change, ~ 2 w_orb |B| ~ 7e-8 T/s, tiny), so over
+ * one B-dot cycle the field direction should turn at |omega x B_hat| rad/s. A frozen magnetometer
+ * whose last bit still flickers passes the bit-identical stuck check, but its direction hardly
+ * moves. Only judged when the gyro-predicted turn rate is above BODY_MAGGYRO_MIN_RATE_RAD_S:
+ * the raw gyro includes the turn-on bias (up to ~7 mrad/s per axis, ~12 mrad/s in magnitude), so
+ * the prediction can be off by that much; 0.05 rad/s (2.9 deg/s) is 4x that, and 2x the hand-off
+ * gate, so it never judges a satellite that is close to handing off. A healthy magnetometer then
+ * reads at least ~(0.05 - 0.012) / 0.05 = 75% of the prediction (minus <1% for the chord over 1 s
+ * below 60 deg/s); a frozen one with +-1 LSB (13 nT) flicker reads ~2e-3 rad/s, i.e. < 5% of it.
+ * BODY_MAGGYRO_FROZEN_FRAC = 25% sits between the two. BODY_MAGGYRO_MISMATCH_CYCLES in a row
+ * (3 s) are needed before the magnetometer is treated as invalid (no B-dot dipole, no hand-off, no
+ * hard-iron update); any consistent or un-judgeable cycle starts the count over. */
+#define BODY_MAGGYRO_MIN_RATE_RAD_S 0.05f
+#define BODY_MAGGYRO_FROZEN_FRAC 0.25f
+#define BODY_MAGGYRO_MISMATCH_CYCLES 3u
+
+/* ---- B-dot spin-up detector (body.c: spinup_track) ----
+ * A coil wired with the wrong polarity can make B-dot pump energy IN: the rate keeps rising and the
+ * satellite never hands off. While detumbling, |gyro| is averaged over windows of
+ * BODY_SPINUP_WINDOW_CYCLES B-dot cycles (only cycles where B-dot computed a dipole and the gyro was
+ * valid; a window with fewer than half of those is thrown away and the comparison starts over).
+ * Each window's mean is compared with the previous window's: a rise of more than
+ * BODY_SPINUP_MIN_RISE_RAD_S counts as rising, anything else restarts the count. BODY_SPINUP_WINDOWS
+ * rising windows in a row latch rejects.bdot_spinup.
+ *   Why these numbers: host sim with the X coil reversed spins up by ~2.5-3 deg/s per 10 min (from
+ * 3 to 60 deg/s), 4-5x the 0.6 deg/s rise needed. Healthy B-dot only removes energy, and the rate
+ * falls; what can still raise the MEAN |gyro| is the bias: |omega + b| changes as omega turns in
+ * the body, by at most 2|b| ~ 1.4 deg/s (3-sigma bias on every axis). Three rises in a row need
+ * > 1.8 deg/s in total, more than that. Detection time: ~40 min of B-dot (1 baseline + 3 windows). */
+#define BODY_SPINUP_WINDOW_CYCLES 600u     /* 10 min of 1 s B-dot cycles */
+#define BODY_SPINUP_MIN_RISE_RAD_S 0.0105f /* 0.6 deg/s per window */
+#define BODY_SPINUP_WINDOWS 3u
 
 /**
  * One ADCS step.
@@ -200,8 +254,14 @@ void body_get_gyro_bias(float* bias);
 // rotation vector), then gyro bias variances ((rad/s)^2). All zero, and returns false, while the attitude
 // hasn't been initialized (detumbling, or after a filter reset)
 bool body_get_covariance_diag(float* diag6);
-// Number of times the filter has been declared failed and reset to detumbling
+/* Number of times the attitude estimate was dropped and body() went back to detumbling because something
+ * went WRONG: orbit lost for ORBIT_MAX_FAIL_TICK ticks, persistent magnetometer fault, persistent gyro
+ * fault, filter divergence / bad output, rate above the pointing limit, degenerate model field.
+ * NOT counted (deliberate, ground-commanded drops): the detumble-only command (body_set_detumble_only)
+ * and a sensor-map change (body_set_sensor_maps). */
 int body_get_filter_resets(void);
+/* True once the B-dot spin-up detector has latched (same as rejects.bdot_spinup; see BODY_SPINUP_*) */
+bool body_bdot_spinup_detected(void);
 /* Apply B* and UTC epoch to the next non-NULL posn_update; consumed once. */
 bool body_set_tle_metadata(float bstar, double epoch_jd);
 // The TLE body() last committed (mean elements in posn_update order); returns false if there isn't one yet

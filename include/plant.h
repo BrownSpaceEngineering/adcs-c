@@ -49,6 +49,8 @@ typedef struct {
     double mag_spike_p, gyro_spike_p; /* probability per tick of a spike on one axis */
     double mag_bias_step_t;           /* s, from this time on add mag_bias_step (T); Inf = off */
     double mag_bias_step[3];
+    double gyro_bias_step_t;          /* s, at this time the gyro bias jumps by gyro_bias_step (rad/s, body); Inf = off */
+    double gyro_bias_step[3];
     double coil_fault_t;              /* s, from this time on multiply coil currents by coil_gain */
     double coil_gain[3];              /* 1 = healthy, 0 = open coil, -1 = reversed polarity */
     double gyro_dead_t0, gyro_dead_t1; /* s, gyro outputs NaN in [t0, t1) (dead part / driver) */
@@ -79,6 +81,11 @@ typedef struct {
     double reboot_uplink_delay_s;        /* s after the reboot until the ground re-sends a TLE */
     double map_bad_t0, map_bad_t1;       /* s, ground uplinks the WRONG sensor maps at t0, the as-built ones at t1 */
     int8_t map_bad_mag[3], map_bad_gyro[3]; /* uplink codes (sensor_frames.h) for the wrong maps */
+    double coil_cfg_t0, coil_cfg_t1;     /* s, ground uplinks coil config coil_cfg at t0, as-built (all +1, on) at t1 */
+    int coil_cfg;                        /*   TEL_ADCS_COIL_* bits: 0-2 enabled x/y/z, 3-5 reversed x/y/z */
+    double override_t;                   /* s, ground ADCS_OVERRIDE at this time: */
+    int override_kind;                   /*   1 B-dot only, 2 magnetorquers off */
+    double override_min;                 /*   minutes it lasts (flight software ends it itself) */
     double dt_fault_t0, dt_fault_t1;     /* s, timing faults in [t0, t1): */
     double dt_jitter;                    /*   true tick length PLANT_DT * (1 + dt_jitter * U(-1, 1)) */
     double dt_miss_p;                    /*   probability body() is not called this tick (coils hold) */
@@ -156,6 +163,10 @@ typedef struct {
     bool no_metadata;               /* bad uplink: elements sent without body_set_tle_metadata */
     int map_event;                  /* 0 none, 1 uplink map_mag / map_gyro, 2 uplink the as-built maps */
     int8_t map_mag[3], map_gyro[3];
+    int coil_event;                 /* 0 none, 1 uplink coil config coil_cfg, 2 uplink the as-built coils */
+    int coil_cfg;                   /* TEL_ADCS_COIL_* bits (coil_event 1) */
+    int override_kind;              /* 0 none, else an ADCS_OVERRIDE this tick: 1 B-dot only, 2 coils off */
+    int override_min;               /* its length in minutes */
 } plant_body_inputs_t;
 
 /* Truth, for logging / scoring */
@@ -197,8 +208,10 @@ typedef struct {
     /* fault state */
     float stuck_mag[3], stuck_gyro[3], stuck_pd[NUM_DIODES]; /* frozen values (body frame / raw) */
     bool have_stuck_mag, have_stuck_gyro, have_stuck_pd;
-    bool reboot_done, tle_bad_done;
+    bool reboot_done, tle_bad_done, gyro_step_done;
     int map_state;                  /* 0 as-built, 1 wrong maps uplinked, 2 restored */
+    int coil_cfg_state;             /* 0 as-built, 1 coil_cfg uplinked, 2 as-built uplinked */
+    bool override_done;
     /* RNG */
     uint64_t rng[4];
     bool have_spare_normal;

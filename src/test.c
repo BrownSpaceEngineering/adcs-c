@@ -286,6 +286,7 @@ int test_run_all(void) {
     test_body();
     test_sensor_map_uplink();
     test_fault_protection();
+    test_bdot_monitors();
     test_matlab_parity();
 
     printf("\n===== SUMMARY =====\n");
@@ -1812,10 +1813,22 @@ void test_photodiodes(void) {
     two[0] = 1.0f;
     two[4] = 1.0f;
     check_true(!get_vec_from_photodiode_readings(two, est), "only two lit pairs -> not in sun");
+    // A NaN diode is dropped on its own (since commit 73d12ff "plant": its pair partner competes alone),
+    // so one bad diode no longer throws away the whole sun vector. NaN the brightest diode, the one that
+    // matters most: the fit uses the remaining lit pair-winners and is still exact for ideal readings.
     float nan_r[NUM_DIODES];
     ideal_photodiode_readings(s, MAX_READING, 0, nan_r);
-    nan_r[3] = NAN;
-    check_true(!get_vec_from_photodiode_readings(nan_r, est), "NaN reading -> rejected");
+    int brightest = 0;
+    for (int i = 1; i < NUM_DIODES; i++) {
+        if (nan_r[i] > nan_r[brightest]) brightest = i;
+    }
+    nan_r[brightest] = NAN;
+    bool nan_in_sun = get_vec_from_photodiode_readings(nan_r, est);
+    check_true(nan_in_sun, "NaN reading -> that diode is dropped, still in sun");
+    check_less("NaN reading: direction from the remaining diodes (deg)", RAD2DEG(vec_angle(est, s)), 0.05);
+    float all_nan[NUM_DIODES];
+    for (int i = 0; i < NUM_DIODES; i++) all_nan[i] = NAN;
+    check_true(!get_vec_from_photodiode_readings(all_nan, est), "all readings NaN -> not in sun");
 }
 
 // =============================================================================================
@@ -2155,6 +2168,20 @@ static void body_sim_bad_mag_step(body_sim_t* s, const float* bad_current, const
     memcpy(s->last_mag, mag, sizeof(mag));
 }
 
+/* Sunlit steps (1 s) until body() hands off to pointing; returns how many it took, or -1 if it didn't
+ * within max_steps. The hand-off is debounced (since commit 73d12ff "plant"): it needs two clean B-dot
+ * samples for dB/dt, then BODY_READY_TO_POINT_TICKS calm ticks in a row, then a B-dot sample tick. So it
+ * takes ~BODY_READY_TO_POINT_TICKS + 2 B-dot cycles, never a single step. Stops on the hand-off tick, so
+ * `currents` holds that tick's command. */
+static int body_sim_step_until_pointing(body_sim_t* s, int max_steps, float* currents) {
+    for (int k = 1; k <= max_steps; k++) {
+        body_sim_step(s, true, 1, currents);
+        if (body_is_pointing()) return k;
+    }
+    return -1;
+}
+#define BODY_HANDOFF_MAX_STEPS ((int)(BODY_READY_TO_POINT_TICKS + 3u * BODY_BDOT_PERIOD_TICKS))
+
 static float body_attitude_error_deg(const body_sim_t* s) {
     float q[4];
     body_get_attitude(q);
@@ -2300,6 +2327,160 @@ void test_fault_protection(void) {
     check_true(sign[0] > 0.0f && en[2], "coil config: body_reset restores all coils, normal polarity");
 }
 
+/* ---- B-dot monitors (magnetometer vs gyro, spin-up) ----
+ * Synthetic detumbling: spin at rate w about body Z, field B = (Bxy cos phi, Bxy sin phi, Bz) with
+ * dphi/dt = -w, which is exactly dB/dt = -omega x B. No orbit (time_valid = false), so only B-dot runs
+ * and the |B| vs WMM check is off. 0.1 s ticks, so one B-dot cycle is 1 s as in flight. */
+typedef struct {
+    float phi;         // field angle in the body X-Y plane (rad)
+    unsigned int tick; // body() calls so far
+} bdot_mon_t;
+
+#define BDOT_MON_DT 0.1f
+#define BDOT_MON_BXY 25e-6f
+#define BDOT_MON_BZ 20e-6f
+
+/* One body() call. w: true rate about body Z (rad/s); gyro_extra: added to the gyro reading (bias,
+ * fault), may be NULL. frozen != NULL: the magnetometer reads that fixed vector plus +-1 LSB (13 nT) of
+ * flicker instead of the true field (defeats the bit-identical stuck check). */
+static void bdot_mon_step(bdot_mon_t* m, float w, const float* gyro_extra, const float* frozen, float* currents) {
+    m->tick++;
+    m->phi -= w * BDOT_MON_DT;
+    float b_body[3] = {BDOT_MON_BXY * cosf(m->phi), BDOT_MON_BXY * sinf(m->phi), BDOT_MON_BZ};
+    if (frozen != NULLPTR) {
+        const float lsb = 1e-6f / 75.0f; // RM3100 at 200 cycle counts
+        for (int i = 0; i < 3; i++) b_body[i] = frozen[i];
+        b_body[m->tick % 3u] += lsb * (float)((int)((m->tick * 7u) % 3u) - 1);
+    }
+    float g_body[3] = {0.0f, 0.0f, w};
+    for (int i = 0; i < 3; i++) {
+        g_body[i] += 1e-5f * (float)((m->tick + (unsigned int)i) % 3u); // a live gyro is never bit-identical
+        if (gyro_extra != NULLPTR) g_body[i] += gyro_extra[i];
+    }
+    float mag_s[3], gyro_s[3], dark[NUM_DIODES] = {0};
+    mag_body_to_sensor(b_body, mag_s);
+    gyro_body_to_sensor(g_body, gyro_s);
+    body(mag_s, mag_s, gyro_s, dark, NULLPTR, 1767225600, 2461041, 0.5f, false, BDOT_MON_DT, currents);
+}
+
+/* n B-dot cycles at rate w(t) = w0 + slope * t (t in s since the start of this call) */
+static void bdot_mon_run(bdot_mon_t* m, unsigned int cycles, float w0, float slope_per_s, const float* frozen,
+                         float* currents) {
+    for (unsigned int k = 0; k < cycles * BODY_BDOT_PERIOD_TICKS; k++) {
+        float t = (float)k * BDOT_MON_DT;
+        bdot_mon_step(m, w0 + slope_per_s * t, NULLPTR, frozen, currents);
+    }
+}
+
+void test_bdot_monitors(void) {
+    begin_suite("B-dot monitors (magnetometer vs gyro, spin-up)");
+    float currents[3], zero[3] = {0, 0, 0}, zero_moment_currents[3];
+    moment2current3axis(zero, Imax, zero_moment_currents);
+    body_sensor_rejects_t rj;
+    bdot_mon_t m;
+    const unsigned int ncyc = 10u;
+    float frozen[3] = {BDOT_MON_BXY, 0.0f, BDOT_MON_BZ};
+
+    // ---- magnetometer vs gyro (BODY_MAGGYRO_*) ----
+    // Consistent pair at 0.2 rad/s: never flagged, and B-dot drives the coils
+    body_reset();
+    memset(&m, 0, sizeof(m));
+    bool any_drive = false;
+    for (unsigned int k = 0; k < ncyc * BODY_BDOT_PERIOD_TICKS; k++) {
+        bdot_mon_step(&m, 0.2f, NULLPTR, NULLPTR, currents);
+        for (int i = 0; i < 3; i++) any_drive |= !exactly(currents[i], zero_moment_currents[i]);
+    }
+    body_get_sensor_rejects(&rj);
+    check_true(rj.mag_gyro_mismatch == 0u && any_drive, "mag vs gyro: consistent field and gyro at 0.2 rad/s pass");
+
+    // Gyro bias on every axis (7 mrad/s, the datasheet 3-sigma) at 0.06 rad/s, just above the judging rate
+    body_reset();
+    memset(&m, 0, sizeof(m));
+    const float bias[3] = {7e-3f, 7e-3f, 7e-3f};
+    for (unsigned int k = 0; k < ncyc * BODY_BDOT_PERIOD_TICKS; k++) bdot_mon_step(&m, 0.06f, bias, NULLPTR, currents);
+    body_get_sensor_rejects(&rj);
+    check_true(rj.mag_gyro_mismatch == 0u, "mag vs gyro: 7 mrad/s gyro bias per axis does not cause a false flag");
+
+    // Frozen magnetometer with +-1 LSB flicker while spinning at 0.2 rad/s: the stuck check misses it, this
+    // check flags it from the BODY_MAGGYRO_MISMATCH_CYCLES-th judged cycle on (cycle 1 has no reference)
+    body_reset();
+    memset(&m, 0, sizeof(m));
+    for (unsigned int k = 0; k < ncyc * BODY_BDOT_PERIOD_TICKS; k++) bdot_mon_step(&m, 0.2f, NULLPTR, frozen, currents);
+    body_get_sensor_rejects(&rj);
+    check_true(rj.mag_stuck == 0u, "mag vs gyro: a flickering frozen magnetometer is NOT caught by the stuck check");
+    check_true(rj.mag_gyro_mismatch == ncyc - BODY_MAGGYRO_MISMATCH_CYCLES,
+               "mag vs gyro: frozen magnetometer flagged on every cycle after MISMATCH_CYCLES");
+    bdot_mon_step(&m, 0.2f, NULLPTR, frozen, currents); // first tick of the next cycle: coils would be driven
+    check_vec_close("mag vs gyro: frozen magnetometer -> no B-dot dipole", currents, zero_moment_currents, 3, 0);
+    // It comes back to life: the next cycle is consistent again and B-dot resumes a cycle later
+    m.phi = 0.0f; // the live field starts where it froze
+    unsigned int before = rj.mag_gyro_mismatch;
+    any_drive = false;
+    for (unsigned int k = 1; k < 3u * BODY_BDOT_PERIOD_TICKS; k++) {
+        bdot_mon_step(&m, 0.2f, NULLPTR, NULLPTR, currents);
+        if (k > 2u * BODY_BDOT_PERIOD_TICKS) {
+            for (int i = 0; i < 3; i++) any_drive |= !exactly(currents[i], zero_moment_currents[i]);
+        }
+    }
+    body_get_sensor_rejects(&rj);
+    check_true(rj.mag_gyro_mismatch == before && any_drive, "mag vs gyro: magnetometer recovers -> accepted, B-dot resumes");
+
+    // Low rate (0.03 rad/s, below BODY_MAGGYRO_MIN_RATE_RAD_S): not judged, even with a frozen magnetometer
+    body_reset();
+    memset(&m, 0, sizeof(m));
+    for (unsigned int k = 0; k < ncyc * BODY_BDOT_PERIOD_TICKS; k++) bdot_mon_step(&m, 0.03f, NULLPTR, frozen, currents);
+    body_get_sensor_rejects(&rj);
+    check_true(rj.mag_gyro_mismatch == 0u, "mag vs gyro: low rate -> not judged (no false flag near hand-off rates)");
+
+    // ---- B-dot spin-up (BODY_SPINUP_*): windows end at 600, 1200, 1800, 2400 s ----
+    const unsigned int W = BODY_SPINUP_WINDOW_CYCLES;
+    const float rise = 0.02f / (float)W; // 0.02 rad/s per window (1.1 deg/s per 10 min): ~2x the threshold
+    // Rising rate: two rises after 3 windows (not yet), latched after the 4th
+    body_reset();
+    memset(&m, 0, sizeof(m));
+    bdot_mon_run(&m, 3u * W + 50u, 0.1f, rise, NULLPTR, currents);
+    body_get_sensor_rejects(&rj);
+    check_true(rj.bdot_spinup == 0u && rj.bdot_spinup_rising == BODY_SPINUP_WINDOWS - 1u && !body_bdot_spinup_detected(),
+               "spin-up: rising for 2 windows -> counted, not latched yet");
+    bdot_mon_run(&m, W, 0.1f + rise * (float)(3u * W + 50u), rise, NULLPTR, currents);
+    body_get_sensor_rejects(&rj);
+    check_true(rj.bdot_spinup == 1u && body_bdot_spinup_detected(), "spin-up: rising for 3 windows in a row -> latched");
+    check_true(rj.mag_gyro_mismatch == 0u, "spin-up: (test field and gyro were consistent throughout)");
+    // Ground action: re-applying the same coil configuration keeps the flag; a real change clears it
+    float sign_now[3];
+    bool en_now[3];
+    body_get_coil_config(sign_now, en_now);
+    body_set_coil_config(sign_now, en_now);
+    check_true(body_bdot_spinup_detected(), "spin-up: re-applying the same coil configuration keeps the flag");
+    float sign_fix[3] = {-1.0f, 1.0f, 1.0f};
+    body_set_coil_config(sign_fix, NULLPTR);
+    body_get_sensor_rejects(&rj);
+    check_true(!body_bdot_spinup_detected() && rj.bdot_spinup_rising == 0u,
+               "spin-up: a coil configuration change clears the flag and the rising count");
+    body_reset();
+    check_true(!body_bdot_spinup_detected(), "spin-up: body_reset clears the flag");
+
+    // Healthy B-dot: falling rate -> never
+    body_reset();
+    memset(&m, 0, sizeof(m));
+    bdot_mon_run(&m, 4u * W + 50u, 0.3f, -rise, NULLPTR, currents);
+    body_get_sensor_rejects(&rj);
+    check_true(rj.bdot_spinup == 0u && rj.bdot_spinup_rising == 0u, "spin-up: falling rate -> never flagged");
+    // Rising, but slower than BODY_SPINUP_MIN_RISE_RAD_S per window -> never
+    body_reset();
+    memset(&m, 0, sizeof(m));
+    bdot_mon_run(&m, 4u * W + 50u, 0.1f, 0.7f * BODY_SPINUP_MIN_RISE_RAD_S / (float)W, NULLPTR, currents);
+    body_get_sensor_rejects(&rj);
+    check_true(rj.bdot_spinup == 0u, "spin-up: a rise under the per-window threshold -> never flagged");
+    // Rising but B-dot not driving (frozen magnetometer, so no dipole): says nothing about the coils -> never
+    body_reset();
+    memset(&m, 0, sizeof(m));
+    bdot_mon_run(&m, 4u * W + 50u, 0.1f, rise, frozen, currents);
+    body_get_sensor_rejects(&rj);
+    check_true(rj.bdot_spinup == 0u, "spin-up: rising while B-dot is not driving (bad magnetometer) -> never flagged");
+    body_reset();
+}
+
 void test_body(void) {
     begin_suite("ADCS step (body.c)");
     float currents[3], zero[3] = {0, 0, 0};
@@ -2393,6 +2574,26 @@ void test_body(void) {
         check_true(rt.tle_rejected == 1u && rt.tle_last_reject == BODY_ORBIT_TIME_EPOCH_MISMATCH &&
                        rt.orbit_fail_reason == BODY_ORBIT_TIME_EPOCH_MISMATCH,
                    "clock a year before the TLE epoch: rejected as a time / epoch mismatch");
+    }
+    {
+        // The time a TLE may be used for: inside 50 days after its epoch, not after
+        body_reset();
+        body_set_tle_metadata(s.tle_bstar, s.tle_epoch_jd - 45.0);
+        body(mag_prev, mag, gyro, diodes_dark, s.tle_mean, s.unix_time, s.jd_int, (float)s.jd_frac, true, 0.5f,
+             currents);
+        body_sensor_rejects_t r45;
+        body_get_sensor_rejects(&r45);
+        body_reset();
+        body_set_tle_metadata(s.tle_bstar, s.tle_epoch_jd - 55.0);
+        body(mag_prev, mag, gyro, diodes_dark, s.tle_mean, s.unix_time, s.jd_int, (float)s.jd_frac, true, 0.5f,
+             currents);
+        body_sensor_rejects_t r55;
+        body_get_sensor_rejects(&r55);
+        check_true(r45.tle_last_reject != BODY_ORBIT_TIME_EPOCH_MISMATCH &&
+                       r55.tle_rejected == 1u && r55.tle_last_reject == BODY_ORBIT_TIME_EPOCH_MISMATCH,
+                   "TLE age window: 45 days after the epoch is not a time mismatch, 55 days is");
+        printf("    (45-day-old TLE: accepted %u, rejected %u, reason %u)\n", r45.tle_accepted, r45.tle_rejected,
+               r45.tle_last_reject);
     }
     {
         // Detumble-only mode: set / get, and body_reset() turns it off
@@ -2536,7 +2737,10 @@ void test_body(void) {
                  currents);
         }
         body_get_sensor_rejects(&rj);
-        check_true(rj.pd_rejected == (BODY_SENSOR_STUCK_TICKS + 2u) + 2u,
+        // pd_rejected is per diode (it used to be one total): check each diode on its own
+        bool dark_never = true;
+        for (int d = 2; d < NUM_DIODES; d++) dark_never &= rj.pd_rejected[d] == 0u;
+        check_true(rj.pd_rejected[0] == BODY_SENSOR_STUCK_TICKS + 2u && rj.pd_rejected[1] == 2u && dark_never,
                    "photodiodes: railed diode rejected every tick, frozen lit diode after STUCK_TICKS, dark zeros never");
         (void)n;
     }
@@ -2568,8 +2772,10 @@ void test_body(void) {
         body_sim_sensors(&s, true, m0, g0, d0);
         memcpy(s.last_mag, m0, sizeof(m0));
     }
-    body_sim_step(&s, true, 1, currents);
-    check_true(body_is_pointing(), "low rates + sun visible -> switches to pointing");
+    int handoff_steps = body_sim_step_until_pointing(&s, BODY_HANDOFF_MAX_STEPS, currents);
+    printf("    (hand-off after %d steps of 1 s)\n", handoff_steps);
+    check_true(handoff_steps >= (int)BODY_READY_TO_POINT_TICKS,
+               "low rates + sun visible -> switches to pointing (debounced: not before READY_TO_POINT_TICKS)");
     float q_dummy[4];
     check_true(body_get_attitude(q_dummy), "attitude is initialized");
     check_less("QUEST initial attitude error (deg)", body_attitude_error_deg(&s), 5.0);
@@ -2688,33 +2894,70 @@ void test_body(void) {
         for (int i = 0; i < 6; i++) all_zero &= diag[i] == 0.0f;
         check_true(!init && all_zero, "filter reset: covariance diagonal reads all zero, not initialized");
     }
-    body_sim_step(&s, true, 1, currents);
-    check_true(body_is_pointing(), "valid magnetometer after a persistent fault resumes pointing");
+    check_true(body_sim_step_until_pointing(&s, BODY_HANDOFF_MAX_STEPS, currents) > 0,
+               "valid magnetometer after a persistent fault resumes pointing");
 
-    // A large rate while pointing is treated as a new tumble or gyro fault.
+    // A one-tick gyro glitch is dropped as a spike (gyro_sample_ok, since commit 2842865): it never reaches
+    // the filter, so there is nothing to diverge from and no reset. (This test used to expect a reset: that
+    // was the behavior before the spike check existed.)
     int resets_before_glitch = body_get_filter_resets();
     {
+        body_sensor_rejects_t r0, r1;
+        body_get_sensor_rejects(&r0);
         float m1[3], g1[3], d1[NUM_DIODES];
         body_sim_advance(&s, 1);
         body_sim_sensors(&s, true, m1, g1, d1);
         g1[0] += 3.0f; // 3 rad for one second
         body(s.last_mag, m1, g1, d1, NULLPTR, s.unix_time, s.jd_int, (float)s.jd_frac, true, 1.0f, currents);
         memcpy(s.last_mag, m1, sizeof(m1));
+        for (int k = 0; k < 20; k++) body_sim_step(&s, true, 1, currents);
+        body_get_sensor_rejects(&r1);
+        check_true(r1.gyro_spike == r0.gyro_spike + 1u && body_is_pointing()
+                       && body_get_filter_resets() == resets_before_glitch,
+                   "gyro glitch (one tick): dropped as a spike, still pointing, no filter reset");
+        check_less("gyro glitch (one tick): attitude error 20 s later (deg)", body_attitude_error_deg(&s), 5.0);
     }
+
+    // A large rate that PERSISTS (a real tumble, or a gyro fault) is accepted after BODY_GYRO_STEP_ACCEPT_TICKS
+    // and is then over MAX_POINTING_RATE_RAD_S (0.3 rad/s): the filter is reset and B-dot takes over.
     int steps_to_reset = -1;
-    for (int k = 0; k < 20; k++) {
+    s.gyro_bias[0] += 0.5f; // gyro reads 0.5 rad/s too high from now on
+    for (int k = 1; k <= (int)BODY_GYRO_STEP_ACCEPT_TICKS + 5; k++) {
         body_sim_step(&s, true, 1, currents);
         if (body_get_filter_resets() > resets_before_glitch) {
             steps_to_reset = k;
             break;
         }
     }
-    check_true(steps_to_reset >= 0, "gyro glitch: divergence detected and the filter is reset");
-    for (int k = 0; k < 5; k++) {
+    s.gyro_bias[0] -= 0.5f; // the fault clears
+    check_true(steps_to_reset == (int)BODY_GYRO_STEP_ACCEPT_TICKS && !body_is_pointing(),
+               "persistent large rate: accepted after ACCEPT_TICKS, then the filter is reset");
+    // The step back to the true rate is itself a spike for ACCEPT_TICKS, then hand-off as usual
+    check_true(body_sim_step_until_pointing(&s, BODY_HANDOFF_MAX_STEPS + (int)BODY_GYRO_STEP_ACCEPT_TICKS, currents) > 0,
+               "persistent large rate: re-initialized with QUEST and pointing again");
+    check_less("persistent large rate: attitude error after re-initialization (deg)", body_attitude_error_deg(&s), 5.0);
+
+    // Ground detumble-only command while pointing: drops to B-dot, but it is a command, not a failure, so
+    // body_get_filter_resets() must not count it (it reports only faults).
+    {
+        int resets_before_cmd = body_get_filter_resets();
+        body_set_detumble_only(true);
         body_sim_step(&s, true, 1, currents);
+        float q_tmp[4];
+        check_true(!body_is_pointing() && !body_get_attitude(q_tmp), "detumble-only command: drops out of pointing");
+        check_true(body_get_filter_resets() == resets_before_cmd,
+                   "detumble-only command: the drop is NOT counted in body_get_filter_resets");
+        bool stayed = true;
+        for (int k = 0; k < BODY_HANDOFF_MAX_STEPS; k++) {
+            body_sim_step(&s, true, 1, currents);
+            stayed &= !body_is_pointing();
+        }
+        check_true(stayed, "detumble-only command: never hands off while it is on");
+        body_set_detumble_only(false);
+        check_true(body_sim_step_until_pointing(&s, BODY_HANDOFF_MAX_STEPS, currents) > 0
+                       && body_get_filter_resets() == resets_before_cmd,
+                   "detumble-only cleared: hands off again, still no reset counted");
     }
-    check_true(body_is_pointing(), "gyro glitch: re-initialized with QUEST and pointing again");
-    check_less("gyro glitch: attitude error after re-initialization (deg)", body_attitude_error_deg(&s), 5.0);
 
     // Position is propagated internally when no update is given
     body_reset();

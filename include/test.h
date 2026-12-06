@@ -15,6 +15,7 @@ void test_ukf_behaviour(void);
 void test_iteration_1vec(void);
 void test_iteration_2vec(void);
 void test_bdot(void);
+void test_bdot_monitors(void);
 void test_pd(void);
 void test_torque_and_currents(void);
 void test_kepler(void);

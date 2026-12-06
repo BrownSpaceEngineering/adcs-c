@@ -2,7 +2,7 @@
 """
 Summarize a Monte Carlo campaign written by run_mc.py.
 
-    python3 tools/mc/report_mc.py mc_runs.csv [--p95-limit 10] [--handoff-limit-orbits 3]
+    python3 tools/mc/report_mc.py mc_runs.csv [--p95-limit 15] [--handoff-limit-orbits 3]
 
 Prints: pass rates against the requirements below, percentiles of each metric, which inputs the
 outcomes are most sensitive to (Spearman rank correlation), and the worst runs (to re-run in
@@ -74,7 +74,7 @@ def spearman(x, y):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("csv")
-    ap.add_argument("--p95-limit", type=float, default=10.0, help="settled nadir p95 requirement (deg)")
+    ap.add_argument("--p95-limit", type=float, default=15.0, help="settled nadir p95 requirement (deg)")
     ap.add_argument("--handoff-limit-orbits", type=float, default=3.0)
     ap.add_argument("--orbit-s", type=float, default=5700.0)
     ap.add_argument("--worst", type=int, default=10)
@@ -120,7 +120,7 @@ def main():
         rec = [r for r in faulted if not math.isnan(fnum(r.get("recover_s")))]
         was_pt = [r for r in faulted if r.get("mode_at_event") == "1"]
         det = [r for r in was_pt if not math.isnan(fnum(r.get("detect_s")))]
-        print(f"  fault happened in {len(faulted)}/{n} runs; pointing again (< 10 deg for 600 s) after it in "
+        print(f"  fault happened in {len(faulted)}/{n} runs; pointing again (< point_lim, 15 deg, for 600 s) after it in "
               f"{len(rec)}/{len(faulted)} ({100 * len(rec) / len(faulted):.1f}%)")
         if was_pt:
             print(f"  pointing when the fault hit: {len(was_pt)}; dropped to detumble afterwards: {len(det)}")

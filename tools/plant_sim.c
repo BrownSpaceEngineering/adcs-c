@@ -14,6 +14,8 @@
  *   errors:   sigma_mag, mag_bias, gyro_bias0, sigma_rrw, sigma_gyro, sigma_pd, pd_spread, albedo,
  *             sf_err, m_res, sigma_D, uplink_days, sigma_at   (worst=... first, then overrides)
  *   faults:   spike_t0, spike_t1, mag_spike_p, gyro_spike_p, mag_bias_step_t, mag_bias_step,
+ *             gyro_bias_step_t, gyro_bias_step=a,b,c (rad/s, body: one-time gyro bias jump),
+ *             kp_scale, kd_scale, bdot_scale (multiply the pointing PD / B-dot gains),
  *             coil_fault_t, coil_gain, kick_t, kick_dw (rad/s), gyro_dead_t0, gyro_dead_t1 (NaN gyro),
  *             clock_jump_t0, clock_jump_t1, clock_jump_days (flight clock offset),
  *             time_invalid_t0, time_invalid_t1 (flight software reports time_valid = false),
@@ -23,6 +25,8 @@
  *             pd_stuck_mask, pd_stuck_t0/t1, pd_rail_mask, pd_rail_t0/t1, pd_rail_val
  *             (a mask without t0 starts at t = 0), reboot_t, reboot_uplink_delay_s,
  *             map_bad_t0, map_bad_t1, map_bad_mag=a,b,c, map_bad_gyro=a,b,c (uplink codes),
+ *             coil_cfg_t0, coil_cfg_t1, coil_cfg (ground coil-config uplink at t0 as TEL_ADCS_COIL_* bits, as-built
+ *             at t1), override_t, override_kind (1 B-dot only, 2 coils off), override_min (ground ADCS_OVERRIDE),
  *             dt_fault_t0/t1, dt_jitter, dt_miss_p, dt_bad_p, dt_scale (any of the last four without
  *             dt_fault_t0 apply from t = 0), tle_bad_t, tle_bad_kind (1..6, see plant.h), tle_bad_at_s
  *   orbit+:   drag_bc (Cd A / m, m^2/kg), rho_scale, tle_age_days (first TLE fitted this long before t = 0)
@@ -44,7 +48,11 @@
  * attitude [.7071 0 .7071 0].
  */
 #include "include/body.h"
+#include "include/newpointing.h"
 #include "include/plant.h"
+#ifdef PLANT_FSW_TASK
+#include "tools/pvdxos/host/fsw_task_host.h" /* adcs-plant-sim-fsw: the real PVDXos ADCS task instead of body() alone */
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,6 +67,10 @@ static double angle_between(const double* a, const double* b) {
     return acos(c > 1 ? 1 : (c < -1 ? -1 : c));
 }
 
+/* Pointing requirement (deg): "acquired" / "recovered" = pointing with nadir error under this for 600 s.
+ * Set with point_lim=; 15 deg is the antenna requirement (2026-12-04). */
+static float g_point_lim = 15.0f;
+
 /* ---------------- per-tick logging / scoring (plant_run's on_tick) ---------------- */
 typedef struct {
     FILE* csv;
@@ -70,9 +82,11 @@ typedef struct {
     int orbit_idx;
     /* 1 Hz history for the summary */
     long n_hist;
-    float *nadir, *est, *rate;
+    float *nadir, *est, *rate, *bias_err; /* bias_err: |estimated - true gyro bias|, mrad/s */
     unsigned char* pointing;
+    unsigned char* sunlit;           /* truth: in sunlight (1 Hz) */
     double t_handoff;
+    double t_spinup;                /* first time body_bdot_spinup_detected() was true (NaN: never) */
     /* fault arming (arm_after_point_s), events, transitions */
     plant_t* plant;
     plant_config_t deferred;        /* the fault set, relative to the arming time */
@@ -104,10 +118,10 @@ typedef struct {
 /* Earliest start of any configured fault (Inf if none) */
 static double earliest_fault(const plant_config_t* c) {
     const plant_faults_t* f = &c->faults;
-    double ts[] = {f->spike_t0, f->mag_bias_step_t, f->coil_fault_t, f->gyro_dead_t0, f->clock_jump_t0,
+    double ts[] = {f->spike_t0, f->mag_bias_step_t, f->gyro_bias_step_t, f->coil_fault_t, f->gyro_dead_t0, f->clock_jump_t0,
                    f->time_invalid_t0, f->detumble_only_t0, f->mag_dead_t0, f->mag_stuck_t0, f->gyro_stuck_t0,
                    f->pd_dead_t0, f->pd_stuck_t0, f->pd_rail_t0, f->reboot_t, f->map_bad_t0, f->dt_fault_t0,
-                   f->tle_bad_t, c->kick_on ? c->kick_t_s : INFINITY};
+                   f->tle_bad_t, c->kick_on ? c->kick_t_s : INFINITY, f->coil_cfg_t0, f->override_t};
     double m = INFINITY;
     for (size_t i = 0; i < sizeof(ts) / sizeof(ts[0]); i++) m = fmin(m, ts[i]);
     return m;
@@ -238,6 +252,7 @@ static void log_tick(long k, const plant_body_inputs_t* in, const float* I, cons
     double wn = sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]) / DEG;
     bool pt = body_is_pointing();
     if (pt && isnan(L->t_handoff)) L->t_handoff = tr->t_s;
+    if (isnan(L->t_spinup) && body_bdot_spinup_detected()) L->t_spinup = tr->t_s;
     track_events(L, in, tr, pt);
     if (pt) {
         L->pointing_ticks++;
@@ -250,11 +265,17 @@ static void log_tick(long k, const plant_body_inputs_t* in, const float* I, cons
         L->nadir[j] = (float)nadir_err;
         L->est[j] = (float)est_err;
         L->rate[j] = (float)wn;
+        float be[3];
+        body_get_gyro_bias(be);
+        double d0 = be[0] - tr->gyro_bias_rad_s[0], d1 = be[1] - tr->gyro_bias_rad_s[1], d2 = be[2] - tr->gyro_bias_rad_s[2];
+        L->bias_err[j] = (float)(1e3 * sqrt(d0 * d0 + d1 * d1 + d2 * d2));
         L->pointing[j] = pt;
+        L->sunlit[j] = tr->sunlit;
     }
     if (L->csv && k % 100 == 0) {
-        fprintf(L->csv, "%.1f,%d,%d,%.4f,%.4f,%.5f,%.4f,%d,%.5f,%.5f,%.5f\n", tr->t_s, pt, body_get_filter_resets(),
-                nadir_err, est_err, wn, pos_err, tr->sunlit, I[0], I[1], I[2]);
+        fprintf(L->csv, "%.1f,%d,%d,%.4f,%.4f,%.5f,%.4f,%d,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f\n", tr->t_s, pt,
+                body_get_filter_resets(), nadir_err, est_err, wn, pos_err, tr->sunlit, I[0], I[1], I[2], w[0] / DEG,
+                w[1] / DEG, w[2] / DEG);
     }
     if (tr->t_s >= L->orbit_idx * L->t_orbit || k == L->n_ticks - 1) {
         if (!L->quiet) {
@@ -312,6 +333,39 @@ static void pd_rejects_list(const body_sensor_rejects_t* rj, char* buf, size_t l
     }
 }
 
+/* Pointing availability over the settled window [i0, n): a 1 Hz sample is "good" if pointing with nadir error under
+ * lim. avail = good fraction (overall, sunlit, eclipse); out_max_s = longest run of bad samples; n_out = number of
+ * separate bad stretches (outages). p95 alone hides HOW the bad 5% is spread (one long loss vs. short spikes). */
+static void availability(const logger_t* L, long i0, float lim, double* avail, double* avail_sun, double* avail_ecl,
+                         double* out_max_s, int* n_out) {
+    long n = 0, g = 0, ns = 0, gs = 0, ne = 0, ge = 0, run = 0, run_max = 0;
+    int outs = 0;
+    for (long j = i0; j < L->n_hist; j++) {
+        bool good = L->pointing[j] && L->nadir[j] < lim;
+        n++;
+        g += good;
+        if (L->sunlit[j]) {
+            ns++;
+            gs += good;
+        } else {
+            ne++;
+            ge += good;
+        }
+        if (good) {
+            run = 0;
+        } else {
+            if (run == 0) outs++;
+            run++;
+            if (run > run_max) run_max = run;
+        }
+    }
+    *avail = n ? (double)g / (double)n : NAN;
+    *avail_sun = ns ? (double)gs / (double)ns : NAN;
+    *avail_ecl = ne ? (double)ge / (double)ne : NAN;
+    *out_max_s = n ? (double)run_max : NAN;
+    *n_out = outs;
+}
+
 static void print_summary(const logger_t* L, const plant_t* p, double t_settle) {
     /* settled window: from handoff + t_settle to the end (1 Hz samples, index = seconds) */
     long i_set = isnan(L->t_handoff) ? L->n_hist : (long)(L->t_handoff + t_settle);
@@ -320,17 +374,34 @@ static void print_summary(const logger_t* L, const plant_t* p, double t_settle) 
     stats(L, L->nadir, i_set, false, &nad_rms, &nad_p95, &nad_max);
     stats(L, L->est, i_set, true, &est_rms, &est_p95, &est_max);
     stats(L, L->rate, i_set, false, &w_rms, &w_p95, &w_max);
+    {
+        /* availability at several limits: 10 / 15 (requirement) / 20 / 30 deg (antenna tilt margin) */
+        static const int lims[] = {10, 15, 20, 30};
+        double hours = (double)(L->n_hist - i_set) / 3600.0;
+        printf("SUMMARY3");
+        for (size_t k = 0; k < sizeof(lims) / sizeof(lims[0]); k++) {
+            double a, as, ae, om;
+            int no;
+            availability(L, i_set, (float)lims[k], &a, &as, &ae, &om, &no);
+            printf(" avail%d=%.4f avail%d_sun=%.4f avail%d_ecl=%.4f out%d_max_s=%.0f out%d_per_h=%.2f", lims[k], a, lims[k],
+                   as, lims[k], ae, lims[k], om, lims[k], hours > 0 ? (double)no / hours : NAN);
+        }
+        /* nadir error only while pointing (nadir_rms / nadir_p95 above count all settled time, B-dot drops too) */
+        double pr, pp, pm;
+        stats(L, L->nadir, i_set, true, &pr, &pp, &pm);
+        printf(" nadir_rms_pt=%.3f nadir_p95_pt=%.3f nadir_max_pt=%.2f\n", pr, pp, pm);
+    }
     long n_pt = 0, n_set = 0;
     for (long j = i_set; j < L->n_hist; j++) {
         n_pt += L->pointing[j];
         n_set++;
     }
-    /* acquisition: time from the first handoff until pointing holds with nadir < 10 deg for 600 s */
+    /* acquisition: time from the first handoff until pointing holds with nadir < g_point_lim for 600 s */
     double t_acq = NAN;
     if (!isnan(L->t_handoff)) {
         long run = 0;
         for (long j = (long)L->t_handoff; j < L->n_hist; j++) {
-            run = (L->pointing[j] && L->nadir[j] < 10.0f) ? run + 1 : 0;
+            run = (L->pointing[j] && L->nadir[j] < g_point_lim) ? run + 1 : 0;
             if (run >= 600) {
                 t_acq = (double)(j - 599) - L->t_handoff;
                 break;
@@ -351,21 +422,36 @@ static void print_summary(const logger_t* L, const plant_t* p, double t_settle) 
     printf("handoff_s=%.1f acquire_s=%.1f point_frac=%.4f point_frac_settled=%.4f nadir_rms=%.3f "
            "nadir_p95=%.3f nadir_max=%.2f est_rms=%.3f est_p95=%.3f rate_rms_degps=%.4f resets=%d uplinks=%ld "
            "tle_resid_m=%.2f rej_gyro_stuck=%u rej_gyro_spike=%u rej_mag_stuck=%u rej_mag_norm=%u rej_mag_nan=%u rej_pd=%lu "
-           "rej_pd_diodes=%s rej_gated=%u tle_accepted=%u tle_rejected=%u tle_last_reject=%u orbit_fail_streak=%u orbit_fail_reason=%u\n",
+           "rej_pd_diodes=%s rej_gated=%u tle_accepted=%u tle_rejected=%u tle_last_reject=%u orbit_fail_streak=%u orbit_fail_reason=%u "
+           "rej_mag_gyro_mismatch=%u rej_bdot_spinup=%u bdot_spinup_rising=%u bdot_spinup_t_s=%.0f\n",
            L->t_handoff, t_acq, (double)L->pointing_ticks / (double)L->n_ticks,
            n_set ? (double)n_pt / (double)n_set : NAN, nad_rms, nad_p95, nad_max, est_rms, est_p95, w_rms,
            body_get_filter_resets(), L->uplinks, p->tle_fit_resid_m, rj.gyro_stuck, rj.gyro_spike, rj.mag_stuck,
            rj.mag_norm, rj.mag_nan, pd_rejects_total(&rj), pd_list, rj.innovation_gated, rj.tle_accepted, rj.tle_rejected, rj.tle_last_reject, rj.orbit_fail_streak,
-           rj.orbit_fail_reason);
+           rj.orbit_fail_reason, rj.mag_gyro_mismatch, rj.bdot_spinup, rj.bdot_spinup_rising, L->t_spinup);
 }
 
-/* First 1 Hz index >= i0 that starts 600 s of pointing with nadir < 10 deg; -1 if none */
+/* First 1 Hz index >= i0 that starts 600 s of pointing with nadir < g_point_lim; -1 if none */
 static long stable_from(const logger_t* L, long i0) {
     long run = 0;
     if (i0 < 0) i0 = 0;
     for (long j = i0; j < L->n_hist; j++) {
-        run = (L->pointing[j] && L->nadir[j] < 10.0f) ? run + 1 : 0;
+        run = (L->pointing[j] && L->nadir[j] < g_point_lim) ? run + 1 : 0;
         if (run >= 600) return j - 599;
+    }
+    return -1;
+}
+
+/* First 1 Hz index >= i0 that starts BIAS_OK_RUN_S of pointing with the gyro bias estimate within BIAS_OK_MRAD of
+ * the truth; -1 if none */
+#define BIAS_OK_MRAD 1.0
+#define BIAS_OK_RUN_S 300
+static long bias_ok_from(const logger_t* L, long i0) {
+    long run = 0;
+    if (i0 < 0) i0 = 0;
+    for (long j = i0; j < L->n_hist; j++) {
+        run = (L->pointing[j] && L->bias_err[j] < BIAS_OK_MRAD) ? run + 1 : 0;
+        if (run >= BIAS_OK_RUN_S) return j - (BIAS_OK_RUN_S - 1);
     }
     return -1;
 }
@@ -386,6 +472,19 @@ static void print_event_summary(const logger_t* L) {
         long j = stable_from(L, (long)L->event_t);
         if (j >= 0) recover = (double)j - L->event_t;
     }
+    /* gyro bias estimate: time to settle after the first hand-off, to re-converge after the event, error over
+     * the last orbit (RMS while pointing), and the largest error after the event (while pointing) */
+    double bias_settle = NAN, bias_reconv = NAN, bias_end = NAN, bias_max_after = NAN, dummy_a, dummy_b;
+    if (!isnan(L->t_handoff)) {
+        long j = bias_ok_from(L, (long)L->t_handoff);
+        if (j >= 0) bias_settle = (double)j - L->t_handoff;
+    }
+    if (isfinite(L->event_t) && L->event_seen) {
+        long j = bias_ok_from(L, (long)L->event_t);
+        if (j >= 0) bias_reconv = fmax(0.0, (double)j - L->event_t);
+        stats(L, L->bias_err, (long)L->event_t, true, &dummy_a, &dummy_b, &bias_max_after);
+    }
+    stats(L, L->bias_err, L->n_hist > 5700 ? L->n_hist - 5700 : 0, true, &bias_end, &dummy_a, &dummy_b);
     /* first hand-off vs the next eclipse entry */
     double margin0 = NAN;
     if (L->n_up > 0) margin0 = next_entry(L, L->up_t[0]) - L->up_t[0];
@@ -417,10 +516,11 @@ static void print_event_summary(const logger_t* L) {
     printf("SUMMARY2 n_handoffs=%d n_drops=%d handoff_ecl_margin_s=%.1f arm_t_s=%.1f event_t_s=%.1f mode_at_event=%d "
            "detect_s=%.1f recover_s=%.1f retumbles=%d rehandoff_none=%d rehandoff_ecl_margin_min_s=%.1f "
            "reacquire_max_s=%.1f reacquire_fail=%d drops_after_rehandoff=%d pd_max=%.4f pos_err_max_km=%.3f "
-           "pos_err_rms_km=%.3f\n",
+           "pos_err_rms_km=%.3f bias_settle_s=%.1f bias_reconv_s=%.1f bias_err_end_mrad=%.3f bias_err_max_after_mrad=%.3f\n",
            L->n_up, L->n_down, margin0, L->arm_t, isfinite(L->event_t) ? L->event_t : NAN, L->mode_at_event, detect,
            recover, L->rt_done, rh_none, rh_margin_min, reacq_max, reacq_fail, rh_drops, L->pd_max, L->pos_err_max_km,
-           L->pos_err_n ? sqrt(L->pos_err_ss / (double)L->pos_err_n) : NAN);
+           L->pos_err_n ? sqrt(L->pos_err_ss / (double)L->pos_err_n) : NAN, bias_settle, bias_reconv, bias_end,
+           bias_max_after);
 }
 
 /* ---------------- argument parsing ---------------- */
@@ -478,6 +578,7 @@ static int apply_run_kv(const char* key, const char* val, opts_t* o) {
     else if (!strcmp(key, "csv")) o->csv = val;
     else if (!strcmp(key, "coupling")) o->coupling = atof(val);
     else if (!strcmp(key, "quiet")) o->quiet = atoi(val);
+    else if (!strcmp(key, "point_lim")) g_point_lim = (float)atof(val);
     else if (!strcmp(key, "gg")) o->gg = atoi(val);
     else if (!strcmp(key, "nan")) o->nan = atoi(val);
     else if (!strcmp(key, "alt_km")) o->alt_km = atof(val);
@@ -524,6 +625,12 @@ static int apply_truth_kv(const char* key, const char* val, plant_config_t* cfg)
     else if (!strcmp(key, "gyro_spike_p")) f->gyro_spike_p = atof(val);
     else if (!strcmp(key, "mag_bias_step_t")) f->mag_bias_step_t = atof(val);
     else if (!strcmp(key, "mag_bias_step")) v3 = f->mag_bias_step;
+    else if (!strcmp(key, "gyro_bias_step_t")) f->gyro_bias_step_t = atof(val);
+    /* controller gain multipliers (mistuned gains; ADCS_GAIN_OVERRIDE build only) */
+    else if (!strcmp(key, "kp_scale")) new_pd_kp_used = NEW_PD_KP * (float)atof(val);
+    else if (!strcmp(key, "kd_scale")) new_pd_kd_used = NEW_PD_KD * (float)atof(val);
+    else if (!strcmp(key, "bdot_scale")) bdot_gain_used = BDOT_GAIN * (float)atof(val);
+    else if (!strcmp(key, "gyro_bias_step")) v3 = f->gyro_bias_step;
     else if (!strcmp(key, "coil_fault_t")) f->coil_fault_t = atof(val);
     else if (!strcmp(key, "gyro_dead_t0")) f->gyro_dead_t0 = atof(val);
     else if (!strcmp(key, "gyro_dead_t1")) f->gyro_dead_t1 = atof(val);
@@ -561,6 +668,12 @@ static int apply_truth_kv(const char* key, const char* val, plant_config_t* cfg)
     else if (!strcmp(key, "map_bad_t1")) f->map_bad_t1 = atof(val);
     else if (!strcmp(key, "map_bad_mag")) { if (parse_codes(val, f->map_bad_mag)) return -1; }
     else if (!strcmp(key, "map_bad_gyro")) { if (parse_codes(val, f->map_bad_gyro)) return -1; }
+    else if (!strcmp(key, "coil_cfg_t0")) f->coil_cfg_t0 = atof(val);
+    else if (!strcmp(key, "coil_cfg_t1")) f->coil_cfg_t1 = atof(val);
+    else if (!strcmp(key, "coil_cfg")) f->coil_cfg = atoi(val);
+    else if (!strcmp(key, "override_t")) f->override_t = atof(val);
+    else if (!strcmp(key, "override_kind")) f->override_kind = atoi(val);
+    else if (!strcmp(key, "override_min")) f->override_min = atof(val);
     else if (!strcmp(key, "dt_fault_t0")) f->dt_fault_t0 = atof(val);
     else if (!strcmp(key, "dt_fault_t1")) f->dt_fault_t1 = atof(val);
     else if (!strcmp(key, "dt_jitter")) f->dt_jitter = atof(val);
@@ -632,7 +745,9 @@ int main(int argc, char** argv) {
     cfg.tle_mean[4] = (float)(o.argp * DEG);
     cfg.tle_mean[5] = (float)(o.ma * DEG);
     cfg.bstar = 0.0f;
-    cfg.tle_epoch_jd = 2460676.5 + o.epoch_offset_days; /* 2025-01-01 00:00 UTC + offset */
+    /* 2027-01-01 00:00 UTC + offset: after launch (PVDXos utc_set() rejects times before 2026-01-01) and inside the
+     * WMM2025 validity (2025-2030) */
+    cfg.tle_epoch_jd = 2461406.5 + o.epoch_offset_days;
     cfg.start_jd = cfg.tle_epoch_jd;
     double q0[4] = {0.7071, 0.0, 0.7071, 0.0};
     if (o.have_q0) memcpy(q0, o.q0, sizeof(q0));
@@ -681,11 +796,14 @@ int main(int argc, char** argv) {
     L.n_ticks = (long)(o.orbits * t_orbit / PLANT_DT);
     L.orbit_idx = 1;
     L.t_handoff = NAN;
+    L.t_spinup = NAN;
     size_t nh = (size_t)(L.n_ticks / 10 + 2);
     L.nadir = malloc(nh * sizeof(float));
     L.est = malloc(nh * sizeof(float));
+    L.bias_err = malloc(nh * sizeof(float));
     L.rate = malloc(nh * sizeof(float));
     L.pointing = malloc(nh);
+    L.sunlit = malloc(nh);
     /* truth eclipse entries over the run (+ an orbit, for margins near the end) */
     double t_run = o.orbits * t_orbit;
     L.ecl = malloc(sizeof(double) * 512);
@@ -715,7 +833,7 @@ int main(int argc, char** argv) {
     if (strcmp(o.csv, "none") != 0) {
         L.csv = fopen(o.csv, "w");
         if (L.csv) {
-            fprintf(L.csv, "t_s,pointing,filter_resets,nadir_err_deg,est_err_deg,w_degps,pos_err_km,sunlit,I_x,I_y,I_z\n");
+            fprintf(L.csv, "t_s,pointing,filter_resets,nadir_err_deg,est_err_deg,w_degps,pos_err_km,sunlit,I_x,I_y,I_z,wx_degps,wy_degps,wz_degps\n");
         }
     }
     if (!L.quiet) {
@@ -728,7 +846,11 @@ int main(int argc, char** argv) {
     body_reset();
     static plant_t plant;
     L.plant = &plant;
+#ifdef PLANT_FSW_TASK
+    long done = plant_run(&plant, &cfg, L.n_ticks, fsw_task_step, &plant, log_tick, &L);
+#else
     long done = plant_run(&plant, &cfg, L.n_ticks, plant_fsw_step_host, NULL, log_tick, &L);
+#endif
     if (L.csv) fclose(L.csv);
     if (done < 0) {
         fprintf(stderr, "plant_init failed (bad TLE?)\n");
@@ -742,16 +864,21 @@ int main(int argc, char** argv) {
         char pd_list[NUM_DIODES * 11 + 1];
         pd_rejects_list(&rj, pd_list, sizeof(pd_list));
         printf("sensor rejects: gyro stuck %u, gyro spike %u, mag stuck %u, mag |B| %u, mag NaN %u, photodiode %lu "
-               "(per diode %s), innovation gated %u, TLE accepted %u / rejected %u\n",
+               "(per diode %s), innovation gated %u, TLE accepted %u / rejected %u, mag vs gyro %u, B-dot spin-up %u\n",
                rj.gyro_stuck, rj.gyro_spike, rj.mag_stuck, rj.mag_norm, rj.mag_nan, pd_rejects_total(&rj), pd_list,
-               rj.innovation_gated, rj.tle_accepted, rj.tle_rejected);
+               rj.innovation_gated, rj.tle_accepted, rj.tle_rejected, rj.mag_gyro_mismatch, rj.bdot_spinup);
     }
     print_summary(&L, &plant, t_orbit); /* settled = one orbit after the hand-off */
     print_event_summary(&L);
+#ifdef PLANT_FSW_TASK
+    fsw_task_print_summary(stdout);
+#endif
     free(L.nadir);
     free(L.est);
+    free(L.bias_err);
     free(L.rate);
     free(L.pointing);
+    free(L.sunlit);
     free(L.ecl);
     return done == L.n_ticks ? 0 : 1;
 }
