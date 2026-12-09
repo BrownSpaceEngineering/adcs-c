@@ -41,6 +41,10 @@ extern const float R_IN_SHADOW[3 * 3];
 /* Largest believable one-tick gyro change (rad/s). The coils give < 2e-4 rad/s per tick; noise is
  * ~1e-4 rad/s. A bigger step is a spike unless it persists for BODY_GYRO_STEP_ACCEPT_TICKS. */
 #define BODY_GYRO_MAX_STEP_RAD_S 0.02f
+/* Plus the torque-free change of a fast tumble: Euler's equations give |dw/dt| <= |w|^2 (each
+ * (J_j - J_k) / J_i is at most 1 in size), so |w|^2 * dt is added to the allowed step. Negligible
+ * while pointing (|w| < 0.3 rad/s: < 0.009 rad/s), but at 150 deg/s an asymmetric tumble really changes
+ * the body rate by ~0.2 rad/s per tick, and without it the gyro would be thrown away as spikes. */
 #define BODY_GYRO_STEP_ACCEPT_TICKS 10u
 /* |B| measured vs |B| WMM: reject the sample if they differ by more than this fraction of |B| WMM
  * (field-model error and calibrated biases are < ~5%; a railed axis is 800 uT). */
@@ -152,6 +156,13 @@ typedef struct {
      * rate is falling or steady; shows "almost latched" before the flag goes up). */
     unsigned int bdot_spinup;
     unsigned int bdot_spinup_rising;
+
+    /* Gyro-form B-dot (see BODY_BDOT_GYRO_*). bdot_gyro_cycles: B-dot cycles whose dipole came from
+     * the gyro form. bdot_frame_disagree: cycles above the gyro-form rate where the gyro-propagated
+     * field direction disagreed with the magnetometer (mag / gyro frames inconsistent, or a sensor
+     * fault), so the plain finite-difference B-dot was used instead. */
+    unsigned int bdot_gyro_cycles;
+    unsigned int bdot_frame_disagree;
 } body_sensor_rejects_t;
 void body_get_sensor_rejects(body_sensor_rejects_t* out);
 
@@ -207,6 +218,31 @@ void body_get_sensor_rejects(body_sensor_rejects_t* out);
 #define BODY_SPINUP_WINDOW_CYCLES 600u     /* 10 min of 1 s B-dot cycles */
 #define BODY_SPINUP_MIN_RISE_RAD_S 0.0105f /* 0.6 deg/s per window */
 #define BODY_SPINUP_WINDOWS 3u
+
+/* ---- Gyro-form B-dot at high rate (body.c, B-dot sample tick) ----
+ * Finite-difference B-dot uses dB/dt from the two last clean samples, i.e. the field as it was at
+ * their midpoint (half a cycle before the sample), and the dipole is then held for the drive part of
+ * the cycle. By the time the coils act, the field has turned by phi = |w| * lag, with the lag from
+ * 0.5 s to 1.3 s here, and the power w . tau = -k |w x B|^2 cos(phi) changes sign at phi = 90 deg:
+ * above ~100 deg/s B-dot pumps energy IN (host sweep: 90 deg/s detumbles, 120 deg/s diverges).
+ *   The gyro form is the same law, m = -k dB/dt = k (w x B), but with w from the gyro, so the field
+ * can be carried forward to the middle of the drive window first (rotate the clean sample by -w * lead,
+ * lead = half the drive time). That removes the lag: the residual phase is +-|w| * lead (0.4 s), so it
+ * keeps removing energy up to the gyro range (328 deg/s).
+ *   It is used only above BODY_BDOT_GYRO_ENTER_RAD_S (back to plain B-dot below EXIT): at low rate
+ * the gyro bias (up to ~0.7 deg/s) is a large part of w, and plain B-dot needs no gyro at all.
+ *   It also needs the magnetometer and gyro frames to agree: every tick the last clean field direction
+ * is carried forward by the gyro, and on the next clean sample it must match the magnetometer within
+ * BODY_BDOT_GYRO_AGREE_RAD. Healthy frames: < ~3 deg (bias x 1 s, noise). A wrong mag or gyro map:
+ * the field turns about a different axis than the gyro says, tens of degrees per cycle at these
+ * rates. If they disagree, plain B-dot is used (rejects.bdot_frame_disagree counts it).
+ * Build with -DBODY_BDOT_GYRO_FORM=0 for plain B-dot only. */
+#ifndef BODY_BDOT_GYRO_FORM
+#define BODY_BDOT_GYRO_FORM 1
+#endif
+#define BODY_BDOT_GYRO_ENTER_RAD_S 0.785f /* 45 deg/s */
+#define BODY_BDOT_GYRO_EXIT_RAD_S 0.524f  /* 30 deg/s */
+#define BODY_BDOT_GYRO_AGREE_RAD 0.349f   /* 20 deg per 1 s cycle */
 
 /**
  * One ADCS step.

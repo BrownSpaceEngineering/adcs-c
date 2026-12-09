@@ -522,6 +522,23 @@ static void print_event_summary(const logger_t* L) {
            recover, L->rt_done, rh_none, rh_margin_min, reacq_max, reacq_fail, rh_drops, L->pd_max, L->pos_err_max_km,
            L->pos_err_n ? sqrt(L->pos_err_ss / (double)L->pos_err_n) : NAN, bias_settle, bias_reconv, bias_end,
            bias_max_after);
+    /* rate: whole-run max, and mean of the last 10 min (did B-dot pump or damp?) */
+    double wmax = 0.0, wmax_t = NAN, wend = 0.0;
+    long n_end = 0;
+    for (long j = 0; j < L->n_hist; j++) {
+        if (L->rate[j] > wmax) {
+            wmax = L->rate[j];
+            wmax_t = (double)j;
+        }
+        if (j >= L->n_hist - 600) {
+            wend += L->rate[j];
+            n_end++;
+        }
+    }
+    body_sensor_rejects_t rj5;
+    body_get_sensor_rejects(&rj5);
+    printf("SUMMARY5 w_max_degps=%.2f w_max_t_s=%.0f w_end_degps=%.3f bdot_gyro_cycles=%u bdot_frame_disagree=%u\n", wmax,
+           wmax_t, n_end ? wend / (double)n_end : NAN, rj5.bdot_gyro_cycles, rj5.bdot_frame_disagree);
 }
 
 /* ---------------- argument parsing ---------------- */
