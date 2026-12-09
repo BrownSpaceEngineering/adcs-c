@@ -322,6 +322,17 @@ static int do_uplink(plant_t* p, const err_model_t* e, plant_body_inputs_t* in, 
 }
 
 /* ---------------- public API ---------------- */
+/* out[i] = sign(c_i) * v[|c_i| - 1] (hw_*_map); a bad code leaves the vector unchanged */
+static void hw_remap_f(float* v, const int8_t* c) {
+    float t[3];
+    for (int i = 0; i < 3; i++) {
+        int a = c[i] < 0 ? -c[i] : c[i];
+        if (a < 1 || a > 3) return;
+        t[i] = c[i] < 0 ? -v[a - 1] : v[a - 1];
+    }
+    memcpy(v, t, sizeof(t));
+}
+
 void plant_default_config(plant_config_t* cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->q0_body_to_eci[0] = 1.0;
@@ -335,7 +346,10 @@ void plant_default_config(plant_config_t* cfg) {
     cfg->faults.clock_jump_t0 = cfg->faults.clock_jump_t1 = INFINITY;
     cfg->faults.time_invalid_t0 = cfg->faults.time_invalid_t1 = INFINITY;
     cfg->faults.detumble_only_t0 = cfg->faults.detumble_only_t1 = INFINITY;
-    for (int i = 0; i < 3; i++) cfg->faults.coil_gain[i] = 1.0;
+    for (int i = 0; i < 3; i++) {
+        cfg->faults.coil_gain[i] = 1.0;
+        cfg->faults.hw_mag_map[i] = cfg->faults.hw_gyro_map[i] = cfg->faults.hw_coil_map[i] = (int8_t)(i + 1);
+    }
     plant_faults_t* f = &cfg->faults;
     f->mag_dead_t0 = f->mag_dead_t1 = INFINITY;
     f->mag_stuck_t0 = f->mag_stuck_t1 = INFINITY;
@@ -618,6 +632,8 @@ void plant_sense(plant_t* p, plant_body_inputs_t* in) {
     /* body() takes raw sensor axes, so report what the hardware would: [U8, U9, U10] and gyro chip axes */
     mag_body_to_sensor(mag_body_f, in->magnetometer);
     gyro_body_to_sensor(gyro_body_f, in->gyro);
+    hw_remap_f(in->magnetometer, F->hw_mag_map); /* mounted / wired differently from sensor_frames.h */
+    hw_remap_f(in->gyro, F->hw_gyro_map);
     for (int k = 0; k < NUM_DIODES; k++) in->photodiodes[k] = pd_bad[k] ? NAN : (float)pd[k];
     /* photodiode faults by mask: railed / offset, frozen, dead (in that order, dead wins) */
     bool pd_rail = in_window(p->t, F->pd_rail_t0, F->pd_rail_t1);
@@ -653,8 +669,11 @@ void plant_step(plant_t* p, const float* currents) {
     double b_eci[3], b_body[3], dip[3], tq[3];
     field_eci(p, p->r, b_eci);
     eci_to_body(p->q, b_eci, b_body);
+    float cmd[3];
+    for (int i = 0; i < 3; i++) cmd[i] = (currents != NULL && isfinite(currents[i])) ? currents[i] : 0.0f;
+    hw_remap_f(cmd, p->cfg.faults.hw_coil_map); /* wiring: which commanded axis drives which coil */
     for (int i = 0; i < 3; i++) {
-        double I = (currents != NULL && isfinite(currents[i])) ? currents[i] : 0.0;
+        double I = cmd[i];
         if (p->t >= p->cfg.faults.coil_fault_t) I *= p->cfg.faults.coil_gain[i]; /* open / reversed coil */
         p->coil_I[i] = I;
         dip[i] = (1.0 + e.sf_err[i]) * K_COIL[i] * I + e.m_res[i] + e.sigma_D * randn(p);

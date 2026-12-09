@@ -53,6 +53,11 @@ typedef struct {
     double gyro_bias_step[3];
     double coil_fault_t;              /* s, from this time on multiply coil currents by coil_gain */
     double coil_gain[3];              /* 1 = healthy, 0 = open coil, -1 = reversed polarity */
+    /* Hardware built / wired differently from what flight software assumes, for the WHOLE run (signed axis
+     * codes like sensor_frames.h: entry i = +-(1-based source axis); {1,2,3} = as expected):
+     *   hw_mag_map / hw_gyro_map: sensor axis i reports +-(true sensor axis |c_i|) (mounting / driver error)
+     *   hw_coil_map: physical coil i is driven by +-(commanded current of axis |c_i|) (swapped / reversed wires) */
+    int8_t hw_mag_map[3], hw_gyro_map[3], hw_coil_map[3];
     double gyro_dead_t0, gyro_dead_t1; /* s, gyro outputs NaN in [t0, t1) (dead part / driver) */
     double clock_jump_t0, clock_jump_t1; /* s, flight clock off by clock_jump_days in [t0, t1) */
     double clock_jump_days;

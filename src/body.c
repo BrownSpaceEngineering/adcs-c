@@ -132,6 +132,10 @@ static float bdot_prev_mag[3];            // last clean sample (T, body)
 static bool bdot_prev_valid = false;
 static float bdot_elapsed_s = 0.0f;       // time since bdot_prev_mag was taken
 static float bdot_moment[3];              // dipole held between samples (A m^2)
+// Gyro-form B-dot (BODY_BDOT_GYRO_*)
+static bool bdot_gyro_mode = false;       // |gyro| went above ENTER and has not yet dropped below EXIT
+static float bdot_pred_unit[3];           // last clean field direction (body), carried forward by the gyro each tick
+static bool bdot_pred_valid = false;
 // Magnetometer vs gyro check (BODY_MAGGYRO_*). Its own reference sample: bdot_prev_mag is dropped
 // when the magnetometer is declared bad, but this check must keep running to see it recover.
 static float maggyro_prev[3];             // last sample that passed the other magnetometer checks (T, body)
@@ -170,6 +174,8 @@ static void reset_bdot_cycle(void) {
     bdot_elapsed_s = 0.0f;
     memset(bdot_prev_mag, 0, sizeof(bdot_prev_mag));
     memset(bdot_moment, 0, sizeof(bdot_moment));
+    bdot_gyro_mode = false;
+    bdot_pred_valid = false;
     // The consistency check compares consecutive B-dot samples, so it starts over with the cycle
     maggyro_prev_valid = false;
     maggyro_streak = 0;
@@ -482,7 +488,7 @@ static bool repeat_check(const float* sample, float* last, int n, unsigned int* 
  * deployment kick) and is accepted, and the rate checks then act on it.
  */
 
-static bool gyro_sample_ok(const float* gyro) {
+static bool gyro_sample_ok(const float* gyro, float dt) {
     if (!all_finite(gyro, 3)) return false;
     if (repeat_check(gyro, gyro_last_raw, 3, &gyro_repeat_ticks)) {
         rejects.gyro_stuck++;
@@ -490,7 +496,9 @@ static bool gyro_sample_ok(const float* gyro) {
     }
     if (gyro_ref_valid) {
         float d[3] = {gyro[0] - gyro_ref[0], gyro[1] - gyro_ref[1], gyro[2] - gyro_ref[2]};
-        if (l2_norm(d, 3) > BODY_GYRO_MAX_STEP_RAD_S) {
+        float w = l2_norm(gyro_ref, 3);
+        float allowed = BODY_GYRO_MAX_STEP_RAD_S + w * w * fminf(dt, 0.5f); // + torque-free tumble change
+        if (l2_norm(d, 3) > allowed) {
             if (++gyro_step_ticks < BODY_GYRO_STEP_ACCEPT_TICKS) {
                 rejects.gyro_spike++;
                 return false;
@@ -734,6 +742,24 @@ static bool mag_gyro_check(const float* mag, bool mag_ok_so_far, const float* gy
 }
 
 /**
+ * v as seen after t seconds in a body spinning at w (body frame): a fixed inertial vector turns about w
+ * by -|w| t (dv/dt = -w x v). Rodrigues' formula; out may not alias v.
+ */
+static void turn_with_body(const float* v, const float* w, float t, float* out) {
+    float wn = l2_norm(w, 3);
+    float ang = -wn * t;
+    if (!(wn > 1e-9f) || !isfinite(ang)) {
+        memcpy(out, v, 3 * sizeof(float));
+        return;
+    }
+    float u[3] = {w[0] / wn, w[1] / wn, w[2] / wn};
+    float c = cosf(ang), s = sinf(ang);
+    float uxv[3] = {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
+    float ud = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    for (int i = 0; i < 3; i++) out[i] = v[i] * c + uxv[i] * s + u[i] * ud * (1.0f - c);
+}
+
+/**
  * B-dot spin-up detector, once per B-dot cycle while detumbling (see BODY_SPINUP_*).
  * bdot_driving: B-dot computed a dipole this cycle (fresh clean samples); only those cycles say
  * anything about what B-dot is doing to the rate. Latches rejects.bdot_spinup; never changes control.
@@ -937,7 +963,7 @@ static void body_core(const float* last_magnetometer_measurements, // 1x3, body
     // Gyro: a bad sample skips the tick. A short gap is bridged by the next good tick (which
     // propagates over unpropagated_s); a long one means the gyro is gone, so stop pointing.
 
-    bool gyro_valid = gyro_sample_ok(gyro_measurements);
+    bool gyro_valid = gyro_sample_ok(gyro_measurements, dt);
     if (!gyro_valid) {
         ++rejects.gyro_fail_streak;
         if (pointing && rejects.gyro_fail_streak >= BODY_GYRO_FAULT_RESET_TICKS) {
@@ -1043,6 +1069,18 @@ static void body_core(const float* last_magnetometer_measurements, // 1x3, body
         (void)last_magnetometer_measurements;
         bdot_tick = bdot_tick >= BODY_BDOT_PERIOD_TICKS ? 1u : bdot_tick + 1u;
         bool sample_tick = bdot_tick == BODY_BDOT_PERIOD_TICKS;
+#if BODY_BDOT_GYRO_FORM
+        // Carry the last clean field direction forward by this tick's rotation (frame-agreement check)
+        if (bdot_pred_valid) {
+            if (gyro_valid) {
+                float turned[3];
+                turn_with_body(bdot_pred_unit, gyro_measurements, dt, turned);
+                memcpy(bdot_pred_unit, turned, sizeof(bdot_pred_unit));
+            } else {
+                bdot_pred_valid = false;
+            }
+        }
+#endif
         if (sample_tick) {
             // A reference older than two cycles (ticks skipped by early returns) is too stale
             bool ref_fresh = bdot_elapsed_s <= 2.0f * (float)BODY_BDOT_PERIOD_TICKS * dt;
@@ -1054,6 +1092,29 @@ static void body_core(const float* last_magnetometer_measurements, // 1x3, body
                 mag_valid = false;
             }
             bool bdot_driving = mag_valid && prev_fresh; // B-dot computes a dipole this cycle
+            bool gyro_form = false;
+#if BODY_BDOT_GYRO_FORM
+            if (gyro_valid) {
+                float wn = l2_norm(gyro_measurements, 3);
+                if (wn > BODY_BDOT_GYRO_ENTER_RAD_S) bdot_gyro_mode = true;
+                else if (wn < BODY_BDOT_GYRO_EXIT_RAD_S) bdot_gyro_mode = false;
+            }
+            float mag_unit_now[3];
+            memcpy(mag_unit_now, magnetometer_measurements, sizeof(mag_unit_now));
+            bool have_unit = mag_valid && normalize_vec(mag_unit_now, 3);
+            if (have_unit && bdot_gyro_mode && gyro_valid && bdot_pred_valid && ref_fresh) {
+                float c = bdot_pred_unit[0] * mag_unit_now[0] + bdot_pred_unit[1] * mag_unit_now[1]
+                          + bdot_pred_unit[2] * mag_unit_now[2];
+                if (c > cosf(BODY_BDOT_GYRO_AGREE_RAD)) gyro_form = true;
+                else rejects.bdot_frame_disagree++;
+            }
+            if (have_unit) {
+                memcpy(bdot_pred_unit, mag_unit_now, sizeof(bdot_pred_unit));
+                bdot_pred_valid = true;
+            } else {
+                bdot_pred_valid = false;
+            }
+#endif
             if (mag_valid) {
                 if (prev_fresh) {
                     float dbdt[3];
@@ -1064,6 +1125,19 @@ static void body_core(const float* last_magnetometer_measurements, // 1x3, body
                     Bdot(magnetometer_measurements, bdot_prev_mag, BDOT_GAIN_USED, bdot_elapsed_s, bdot_moment);
                 } else {
                     memset(bdot_moment, 0, sizeof(bdot_moment));
+                }
+                if (gyro_form) {
+                    // m = k (w x B), B carried forward to the middle of the drive window (see BODY_BDOT_GYRO_*)
+                    float lead_s = 0.5f * (float)(BODY_BDOT_PERIOD_TICKS - BODY_BDOT_QUIET_TICKS) * dt;
+                    float b_ahead[3];
+                    turn_with_body(magnetometer_measurements, gyro_measurements, lead_s, b_ahead);
+                    const float* w = gyro_measurements;
+                    float k = BDOT_GAIN_USED;
+                    bdot_moment[0] = k * (w[1] * b_ahead[2] - w[2] * b_ahead[1]);
+                    bdot_moment[1] = k * (w[2] * b_ahead[0] - w[0] * b_ahead[2]);
+                    bdot_moment[2] = k * (w[0] * b_ahead[1] - w[1] * b_ahead[0]);
+                    rejects.bdot_gyro_cycles++;
+                    bdot_driving = true;
                 }
                 memcpy(bdot_prev_mag, magnetometer_measurements, sizeof(bdot_prev_mag));
                 bdot_prev_valid = true;

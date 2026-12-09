@@ -157,6 +157,9 @@ static int apply_truth_kv(const char* key, const char* val, plant_config_t* cfg)
     else if (!strcmp(key, "map_bad_t1")) f->map_bad_t1 = atof(val);
     else if (!strcmp(key, "map_bad_mag")) { if (parse_codes(val, f->map_bad_mag)) return -1; }
     else if (!strcmp(key, "map_bad_gyro")) { if (parse_codes(val, f->map_bad_gyro)) return -1; }
+    else if (!strcmp(key, "hw_mag_map")) { if (parse_codes(val, f->hw_mag_map)) return -1; }
+    else if (!strcmp(key, "hw_gyro_map")) { if (parse_codes(val, f->hw_gyro_map)) return -1; }
+    else if (!strcmp(key, "hw_coil_map")) { if (parse_codes(val, f->hw_coil_map)) return -1; }
     else if (!strcmp(key, "coil_cfg_t0")) f->coil_cfg_t0 = atof(val);
     else if (!strcmp(key, "coil_cfg_t1")) f->coil_cfg_t1 = atof(val);
     else if (!strcmp(key, "coil_cfg")) f->coil_cfg = atoi(val);
