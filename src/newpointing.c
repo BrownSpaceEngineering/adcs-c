@@ -70,7 +70,7 @@ bool new_pd(const float* r_eci, const float* v_eci, const float* q_b2eci, const 
         torque_cmd[i] = PD_KP_USED * z_cross_nadir[i] - PD_KD_USED * w_orbital2body_in_body[i];
     }
 
-    // m = cross(b_body, torque_cmd); unsaturated here, the caller scales it to the coil limits
+    // m = cross(b_body, torque_cmd); unsaturated here, moment2current3axis clips each axis to its coil limit
     float m[3];
     cross(b_body, torque_cmd, m);
 

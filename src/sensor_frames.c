@@ -4,7 +4,7 @@
 // clang-format off
 #define MAG_AS_BUILT {                                                                        \
     .axis = {0,    1,    2},     /* body X = U8, body Y = U9, body Z = U10 ... */           \
-    .sign = {1.0f, 1.0f, 1.0f}, /* ... with Z flipped: body Z = U10 */                    \
+    .sign = {1.0f, 1.0f, 1.0f},  /* ... no flips (verified by the six-face coil test) */  \
 }
 #define GYRO_AS_BUILT {                                                                       \
     .axis = {1,     0,     2},     /* body X = gyro Y, body Y = gyro X, body Z = gyro Z ... */ \

@@ -21,7 +21,7 @@ extern float new_pd_kp_used, new_pd_kd_used;
 
 /**
  * Nadir-pointing PD (port of the MATLAB fcn): drives body +Z toward nadir and damps the body rate
- * relative to the orbital frame, then maps the torque to a magnetic dipole (not saturated: body() scales it to the coil limits).
+ * relative to the orbital frame, then maps the torque to a magnetic dipole (not saturated here: moment2current3axis clips each axis to its coil limit).
  *
  *   r_eci, v_eci:        position (m) and velocity (m/s), ECI
  *   q_b2eci:             body->ECI quaternion, ACTIVE, scalar first
