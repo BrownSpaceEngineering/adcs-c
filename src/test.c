@@ -1490,6 +1490,26 @@ void test_torque_and_currents(void) {
     moment2current3axis(m_big, NULL, I);
     float expected3[3] = {MTQ_IMAX[0], -MTQ_IMAX[1], MTQ_IMAX[2]};
     check_vec_close("NULL Imax clamps to hardware limits (0.156 solid, 0.104 air)", I, expected3, 3, 0);
+
+    // Saturation by scaling: within limits unchanged; over limits, same direction, worst axis exactly at its cap
+    float ms[3] = {0.2f, -0.05f, 0.03f};
+    float ms0[3] = {ms[0], ms[1], ms[2]};
+    moment_scale_to_limits(ms, NULL);
+    check_vec_close("dipole within the coil limits is not scaled", ms, ms0, 3, 0);
+    float mb[3] = {0.6f, -0.2f, 0.05f};
+    moment_scale_to_limits(mb, NULL);
+    float sx = MTQ_K[0] * MTQ_IMAX[0] / 0.6f;
+    float exp_x[3] = {0.6f * sx, -0.2f * sx, 0.05f * sx};
+    check_vec_close("X over its limit: whole dipole scaled, X at k*Imax", mb, exp_x, 3, 1e-6f);
+    float mz[3] = {0.2f, 0.1f, -0.2f};
+    moment_scale_to_limits(mz, NULL);
+    float sz = MTQ_K[2] * MTQ_IMAX[2] / 0.2f;
+    float exp_z[3] = {0.2f * sz, 0.1f * sz, -0.2f * sz};
+    check_vec_close("Z over its limit: X and Y scaled down with it", mz, exp_z, 3, 1e-6f);
+    float mu[3] = {5.0f, 0.1f, 0.05f}; // no_lim = {-1, 1, -1}: X unlimited, Y under its cap (2.6)
+    float mu0[3] = {mu[0], mu[1], mu[2]};
+    moment_scale_to_limits(mu, no_lim);
+    check_vec_close("negative Imax: an unlimited axis does not force scaling", mu, mu0, 3, 0);
 }
 
 // =============================================================================================
