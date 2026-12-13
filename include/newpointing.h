@@ -18,11 +18,10 @@
 // Host Monte Carlo only (adcs-plant-sim): gains used by new_pd(), defaults NEW_PD_KP / NEW_PD_KD. Never in flight.
 extern float new_pd_kp_used, new_pd_kd_used;
 #endif
-extern const float NEW_PD_MAX_DIPOLE[3]; // A*m^2, per body axis
 
 /**
  * Nadir-pointing PD (port of the MATLAB fcn): drives body +Z toward nadir and damps the body rate
- * relative to the orbital frame, then maps the torque to a saturated magnetic dipole.
+ * relative to the orbital frame, then maps the torque to a magnetic dipole (not saturated here: moment2current3axis clips each axis to its coil limit).
  *
  *   r_eci, v_eci:        position (m) and velocity (m/s), ECI
  *   q_b2eci:             body->ECI quaternion, ACTIVE, scalar first
@@ -30,7 +29,7 @@ extern const float NEW_PD_MAX_DIPOLE[3]; // A*m^2, per body axis
  *   w_eci2body_in_body:  body rate relative to ECI, body coordinates, rad/s
  *
  * Outputs (any may be NULL):
- *   m_out:      commanded dipole (A*m^2), clamped to +-NEW_PD_MAX_DIPOLE
+ *   m_out:      commanded dipole (A*m^2), unsaturated
  *   torque_out: torque that dipole produces, m x b_body
  *   crs_out:    |z_body x nadir_body| = sin(pointing error)
  *

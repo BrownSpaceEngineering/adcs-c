@@ -11,14 +11,13 @@
  *  \param[in] Imax    : OPTIONAL 3-element array of current limits [A]: Imax == NULL, use hardware defaults; Imax[i] < 0, no limit on that axis
  *  \param[out] I_out   : 3-element output array for coil currents [Ix, Iy, Iz] [A]
  */
+/* Linear torquer gains k = m / I [A·m2 per A] (bench-measured by the hardware team)
+ *   solid core: 2.6, air core: 1.02
+ */
+static const float32_t k[3] = {2.6f, 2.6f, 1.02f};   // X,Y Solid, Z Air
+static const float32_t Imax_default[3] = {0.156f, 0.156f, 0.104f};   // A, bench-measured by the hardware team
+
 void moment2current3axis(const float32_t *m, const float32_t *Imax, float32_t *I_out) {
-
-    /* Linear torquer gains k = m / I [A·m2 per A] (from hardware team, subject to change)
-     *   solid core: 2.6, air core: 1.02
-     */
-
-    const float32_t k[3] = {2.6f, 2.6f, 1.02f};   // X,Y Solid, Z Air
-    static const float32_t Imax_default[3] = {0.156f, 0.156f, 0.104f};   // A, per hardware team (subject to change)
     
     /* Convert moments to currents: I = m / k */
     for (int i = 0; i < 3; i++) {

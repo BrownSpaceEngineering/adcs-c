@@ -1490,6 +1490,7 @@ void test_torque_and_currents(void) {
     moment2current3axis(m_big, NULL, I);
     float expected3[3] = {MTQ_IMAX[0], -MTQ_IMAX[1], MTQ_IMAX[2]};
     check_vec_close("NULL Imax clamps to hardware limits (0.156 solid, 0.104 air)", I, expected3, 3, 0);
+
 }
 
 // =============================================================================================
@@ -1993,10 +1994,10 @@ void test_sensor_frames(void) {
     const float raw[3] = {1.0f, 2.0f, 3.0f};
     float out[3], back[3];
 
-    // Hardware table: body = (U8, U9, -U10)
+    // Hardware table: body = (U8, U9, U10) (six-face coil and flip tests, 2026-12-12/13)
     mag_sensor_to_body(raw, out);
-    const float mag_expected[3] = {1.0f, 2.0f, -3.0f};
-    check_vec_close("magnetometer [U8,U9,U10] = (1,2,3) -> body (1,2,-3)", out, mag_expected, 3, 0);
+    const float mag_expected[3] = {1.0f, 2.0f, 3.0f};
+    check_vec_close("magnetometer [U8,U9,U10] = (1,2,3) -> body (1,2,3)", out, mag_expected, 3, 0);
 
     // Hardware table: body = (-gyro_y, -gyro_x, -gyro_z)
     gyro_sensor_to_body(raw, out);
@@ -2018,9 +2019,9 @@ void test_sensor_frames(void) {
     {
         int8_t codes[3];
         sensor_axis_map_t m;
-        const int8_t mag_codes[3] = {1, 2, -3}, gyro_codes[3] = {-2, -1, -3};
+        const int8_t mag_codes[3] = {1, 2, 3}, gyro_codes[3] = {-2, -1, -3};
         sensor_map_to_codes(&MAG_SENSOR_TO_BODY, codes);
-        check_true(memcmp(codes, mag_codes, 3) == 0, "magnetometer as-built map encodes as {1, 2, -3}");
+        check_true(memcmp(codes, mag_codes, 3) == 0, "magnetometer as-built map encodes as {1, 2, 3}");
         sensor_map_to_codes(&GYRO_SENSOR_TO_BODY, codes);
         check_true(memcmp(codes, gyro_codes, 3) == 0, "gyro as-built map encodes as {-2, -1, -3}");
         bool round_trip = true;
@@ -2039,8 +2040,8 @@ void test_sensor_frames(void) {
         }
         check_true(valid == 48 && rotations == 24, "exactly 48 valid codes (24 rotations, 24 reflections)");
         check_true(round_trip, "every valid code decodes to a signed permutation and encodes back to itself");
-        check_true(sensor_map_det(&MAG_SENSOR_TO_BODY) < 0.0f && sensor_map_det(&GYRO_SENSOR_TO_BODY) > 0.0f,
-                   "sensor_map_det: magnetometer -1 (reflection), gyro +1");
+        check_true(sensor_map_det(&MAG_SENSOR_TO_BODY) > 0.0f && sensor_map_det(&GYRO_SENSOR_TO_BODY) > 0.0f,
+                   "sensor_map_det: magnetometer +1, gyro +1 (both proper rotations)");
     }
     check_true(is_signed_permutation(&MAG_SENSOR_TO_BODY), "magnetometer map is a signed permutation (orthonormal)");
     check_true(is_signed_permutation(&GYRO_SENSOR_TO_BODY), "gyro map is a signed permutation (orthonormal)");
@@ -2191,7 +2192,7 @@ static float body_attitude_error_deg(const body_sim_t* s) {
 // Ground-commanded sensor -> body maps (body_set_sensor_maps)
 void test_sensor_map_uplink(void) {
     begin_suite("sensor map uplink");
-    const int8_t mag_built[3] = {1, 2, -3}, gyro_built[3] = {-2, -1, -3};
+    const int8_t mag_built[3] = {1, 2, 3}, gyro_built[3] = {-2, -1, -3};
     int8_t mag_codes[3], gyro_codes[3];
     float currents[3];
 
@@ -2201,7 +2202,7 @@ void test_sensor_map_uplink(void) {
                "after body_reset the active maps are the as-built ones");
 
     // Bad uplinks change nothing, and a bad gyro map also blocks a good magnetometer map in the same call
-    const int8_t dup[3] = {1, 1, 3}, zero_code[3] = {0, 2, 3}, too_big[3] = {4, 2, 3}, flip_z[3] = {1, 2, 3};
+    const int8_t dup[3] = {1, 1, 3}, zero_code[3] = {0, 2, 3}, too_big[3] = {4, 2, 3}, flip_z[3] = {1, 2, -3}; // flip_z: the old (wrong) -U10 map
     const int8_t gyro_mirror[3] = {-1, -2, -3}; // det -1
     check_true(!body_set_sensor_maps(dup, NULLPTR), "magnetometer map naming an axis twice is rejected");
     check_true(!body_set_sensor_maps(zero_code, NULLPTR), "code 0 is rejected");
@@ -2249,11 +2250,11 @@ void test_sensor_map_uplink(void) {
     const float raw[3] = {1.0f, 2.0f, 3.0f}, body_v[3] = {1.0f, 2.0f, 3.0f};
     float out[3];
     mag_sensor_to_body(raw, out);
-    const float flight_expected[3] = {1.0f, 2.0f, 3.0f};
-    check_vec_close("flight path uses the uplinked map: (1,2,3) -> body (1,2,3)", out, flight_expected, 3, 0);
+    const float flight_expected[3] = {1.0f, 2.0f, -3.0f};
+    check_vec_close("flight path uses the uplinked map: (1,2,3) -> body (1,2,-3)", out, flight_expected, 3, 0);
     mag_body_to_sensor(body_v, out);
-    const float hw_expected[3] = {1.0f, 2.0f, -3.0f};
-    check_vec_close("hardware model keeps the as-built map: body (1,2,3) -> sensor (1,2,-3)", out, hw_expected, 3, 0);
+    const float hw_expected[3] = {1.0f, 2.0f, 3.0f};
+    check_vec_close("hardware model keeps the as-built map: body (1,2,3) -> sensor (1,2,3)", out, hw_expected, 3, 0);
 
     // With the wrong map the magnetometer disagrees with the field model: note how it does, then restore
     float worst_wrong = 0.0f;
@@ -2630,7 +2631,7 @@ void test_body(void) {
         }
         if (c == BODY_BDOT_PERIOD_TICKS) memcpy(held, currents, sizeof(held));
     }
-    // The samples are raw [U8, U9, U10]; B-dot acts on the body-frame field (body Z = -U10)
+    // The samples are raw [U8, U9, U10]; B-dot acts on the body-frame field (body Z = +U10)
     float body_sample1[3], body_sample2[3];
     mag_sensor_to_body(mag_sample1, body_sample1);
     mag_sensor_to_body(mag_sample2, body_sample2);
@@ -2643,9 +2644,9 @@ void test_body(void) {
     check_vec_close("B-dot: sample tick commands -k dB/dt from consecutive clean samples (one cycle apart)", currents,
                     expected, 3, 1e-10f);
     check_true(quiet_ok, "B-dot: coils commanded off on the quiet ticks before each sample");
-    // ramp[2] > 0 in raw U10 means body Z field decreasing, so -k dB/dt gives a positive Z dipole
-    check_true(expected[2] > 0.0f && exactly(currents[2], expected[2]),
-               "B-dot: Z current uses body Z = -U10 (sign flipped from the raw reading)");
+    // ramp[2] > 0 in raw U10 means body Z field increasing, so -k dB/dt gives a negative Z dipole
+    check_true(expected[2] < 0.0f && exactly(currents[2], expected[2]),
+               "B-dot: Z current uses body Z = +U10 (same sign as the raw reading)");
     // Hold: next cycle's non-quiet ticks repeat the sample-tick command
     for (unsigned int k = 1; k < BODY_BDOT_PERIOD_TICKS - BODY_BDOT_QUIET_TICKS; k++) {
         for (int i = 0; i < 3; i++) gyro_k[i] = gyro[i] + 1e-5f * (float)((k + 1u + (unsigned int)i) % 3u);

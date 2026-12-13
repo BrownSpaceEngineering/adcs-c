@@ -10,7 +10,7 @@
  *   -----+--------------+------+-------------
  *    X   |   U8         |  -Y  |  C2
  *    Y   |   U9         |  -X  |  C1
- *    Z   |  -U10        |  -Z  |  Air
+ *    Z   |   U10        |  -Z  |  Air
  *   (S-band antenna on +Z)
  *
  * Magnetometer readings arrive as [U8, U9, U10]; gyro readings in the gyro's own [x, y, z].
@@ -26,7 +26,7 @@
  * hardware, which an uplink can't change.
  *
  * Uplink encoding: one int8 per body axis, +-1 / +-2 / +-3 = +- sensor x / y / z. E.g. the
- * magnetometer default is {1, 2, -3}, the gyro default {-2, -1, -3}. Valid codes name each sensor
+ * magnetometer default is {1, 2, 3}, the gyro default {-2, -1, -3}. Valid codes name each sensor
  * axis exactly once (48 maps: 24 rotations, 24 reflections). A gyro map must also be a proper rotation
  * (det +1): a single 3-axis chip can't be mirrored. The magnetometer's three separate coils can.
  */

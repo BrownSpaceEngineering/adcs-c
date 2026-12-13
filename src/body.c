@@ -679,8 +679,7 @@ static void project_dipole_to_enabled(float* m, const float* b_body) {
     }
     float out[3] = {0.0f, 0.0f, 0.0f};
     for (int k = 0; k < ne; k++) {
-        int i = idx[k];
-        out[i] = fmaxf(-NEW_PD_MAX_DIPOLE[i], fminf(u[k], NEW_PD_MAX_DIPOLE[i]));
+        out[idx[k]] = u[k]; // clipped per axis afterwards by moment2current3axis
     }
     memcpy(m, out, sizeof(out));
 }
@@ -1329,7 +1328,7 @@ static void body_core(const float* last_magnetometer_measurements, // 1x3, body
     // A disabled coil: put its share on the coils that still work
     project_dipole_to_enabled(m_out, b_body);
 
-    // Moment -> coil currents (desired), then the coil configuration (polarity / enable)
+    // Moment -> coil currents, each axis clipped to its own limit, then the coil configuration (polarity / enable)
     moment2current3axis(m_out, Imax, output_currents);
     apply_coil_config(output_currents);
 }

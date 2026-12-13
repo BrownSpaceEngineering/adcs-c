@@ -66,7 +66,7 @@ relative to this repo; "PVDXos" paths to `PVDXosV2/src`. ★ = top-5 risk.
 
 | Constant | Value | Where | Meaning | Ask / verify | Risk if wrong |
 |---|---|---|---|---|---|
-| ★ `MAG_AS_BUILT` | (U8, U9, -U10), codes {1,2,-3}, det -1 | src/sensor_frames.c:5-8 | Magnetometer axes to body | Rotate in a known field / Helmholtz cage; confirm the mirror. Fixable by uplink | Wrong attitude; B-dot pumps energy |
+| ★ `MAG_AS_BUILT` | (U8, U9, U10), codes {1,2,3}, det +1. Verified 2026-12-13 (six-face coil test + up/down flips); was {1,2,-3} | src/sensor_frames.c:5-8 | Magnetometer axes to body | Done: six-face coil test. Fixable by uplink | Wrong attitude; B-dot pumps energy |
 | ★ RM3100 register order | "opposite from documentation" | PVDXos drivers/magnetometer/magnetometer_driver.h:17 | Which channel becomes U8/U9/U10 | Magnet on each axis | Axes swapped |
 | ★ `GYRO_AS_BUILT` | (-gy, -gx, -gz), codes {-2,-1,-3} | src/sensor_frames.c:9-12 | Gyro axes to body | Turntable about each axis | Wrong rate |
 | Magnetometer cycle count / gain | 200 / 74.9 LSB/uT | magnetometer_driver.h:62,69; .c:103 | Count-to-uT | Datasheet + known field | Scale error |

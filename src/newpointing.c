@@ -13,8 +13,6 @@ float new_pd_kp_used = NEW_PD_KP, new_pd_kd_used = NEW_PD_KD;
 #include <math.h>
 #include <string.h>
 
-const float NEW_PD_MAX_DIPOLE[3] = {0.32f, 0.32f, 0.11f};
-
 // out = R^T * v, with R row-major 3x3 (ECI->body when R is body->ECI)
 static void mat3_transpose_mul(const float* R, const float* v, float* out) {
     for (int i = 0; i < 3; i++) {
@@ -72,12 +70,9 @@ bool new_pd(const float* r_eci, const float* v_eci, const float* q_b2eci, const 
         torque_cmd[i] = PD_KP_USED * z_cross_nadir[i] - PD_KD_USED * w_orbital2body_in_body[i];
     }
 
-    // m = cross(b_body, torque_cmd); m = max(-maxdipole, min(m, maxdipole))
+    // m = cross(b_body, torque_cmd); unsaturated here, moment2current3axis clips each axis to its coil limit
     float m[3];
     cross(b_body, torque_cmd, m);
-    for (int i = 0; i < 3; i++) {
-        m[i] = fmaxf(-NEW_PD_MAX_DIPOLE[i], fminf(m[i], NEW_PD_MAX_DIPOLE[i]));
-    }
 
     if (m_out != NULL) memcpy(m_out, m, sizeof(m));
     return true;

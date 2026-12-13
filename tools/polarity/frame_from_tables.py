@@ -27,8 +27,8 @@ INPUT (CSV, header row, column names are case-insensitive; extra columns are ign
 
 OUTPUT
 
-  Per device: the map as sensor_frames.h codes, body[i] = sign * sensor[|code|-1] (e.g. the as-built
-  magnetometer {1, 2, -3} means body = [U8, U9, -U10]), the matching C initializer, whether it equals
+  Per device: the map as sensor_frames.h codes, body[i] = sign * sensor[|code|-1] (e.g. the old
+  magnetometer map {1, 2, -3} meant body = [U8, U9, -U10]), the matching C initializer, whether it equals
   the as-built map, how decisive the answer is, and warnings when the data disagree with itself.
 
 METHOD
@@ -52,7 +52,7 @@ import sys
 
 AXES = "xyz"
 # As built (src/sensor_frames.c): codes are +-(sensor axis + 1) per body axis
-AS_BUILT = {"mag": (1, 2, -3), "gyro": (-2, -1, -3)}
+AS_BUILT = {"mag": (1, 2, 3), "gyro": (-2, -1, -3)}
 SENSOR_NAMES = {"mag": ("U8", "U9", "U10"), "gyro": ("gyro x", "gyro y", "gyro z")}
 FIELD_DOWN_UT = 47.0  # vertical field magnitude in Providence, for the plausibility check only
 
